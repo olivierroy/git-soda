@@ -1,0 +1,31 @@
+# Git Soda
+
+A mouse-first Git review tool for a terminal pane. It shows staged, modified, untracked and conflicted files separately, with a syntax-colored diff beside the list.
+
+## Install and run
+
+Requires a recent stable Rust toolchain, Cargo and Git. From this checkout:
+
+```sh
+cargo install --path . --locked
+```
+
+Then run `git-soda` inside a Git repository, or pass a repository path: `git-soda /path/to/repository`. Make sure Cargo's bin directory is on your `PATH`. The executable and repository must be on the same machine.
+
+To build without installing, run `cargo build --release --locked` and use `target/release/git-soda`.
+
+## Review
+
+- Click a file; drag over the changed diff lines to select them. Selected lines have a blue background.
+- Click **Stage**, **Unstage** or **Revert** in the bottom bar, or right-click for the actions menu. Revert changes the working tree and asks for confirmation.
+- Right-click a file to stage or unstage it, copy its relative path, or delete it (with confirmation). Modified files also have a whole-file revert action.
+- Click the commit message box, type a subject, press Enter, then click **Commit**. Only staged changes are committed.
+- Scroll the file and diff panes with the mouse wheel; visible scrollbars indicate position. `Tab` switches keyboard focus between files and the diff. Arrow keys move, `Space` selects a line, and `Shift` + arrow extends a selection. `s` stages or unstages the current file or selected lines, depending on focus; `x` reverts the file or selection after confirmation. The shortcut bar changes with the active pane, file and dialog, and its actions can also be clicked. `r` refreshes and `q` quits.
+
+Clipboard copying uses the terminal's OSC 52 support.
+
+## Current limitations
+
+This is an initial implementation, not complete Git Cola parity. Partial-line actions support modified tracked text files, not untracked, binary, renamed, added or deleted files, or files without a final newline. Whole-file actions are available where appropriate. Diff lines are selected as rows, not individual characters. The commit editor currently accepts a single-line subject. The repository is checked for changes every two seconds; the view refreshes when the file list or selected diff changes. A partial operation refuses to apply if the diff has changed since selection. A selection across multiple hunks is applied as one Git patch, so Git either accepts or rejects it as a whole. A failed operation displays Git's error.
+
+Run `cargo test` to exercise patch staging, unstaging, reverting, stale-diff protection, file categories and mouse selection against temporary repositories.
