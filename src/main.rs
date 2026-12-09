@@ -33,8 +33,30 @@ enum Action {
     UnstageFile,
     RevertFile,
     CopyPath,
+    CopyLines,
 }
 type Menu = (u16, u16, Vec<(String, Action)>);
+
+#[derive(Clone, Copy)]
+enum Pane {
+    Files,
+    Diff,
+}
+
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    pane: Pane,
+    grab_offset: u16,
+}
+
+struct ScrollGeometry {
+    rect: Rect,
+    track_top: u16,
+    track_len: u16,
+    thumb_start: u16,
+    thumb_len: u16,
+    max_scroll: usize,
+}
 
 struct App {
     repo: Repo,
@@ -44,6 +66,7 @@ struct App {
     anchor: Option<usize>,
     end: Option<usize>,
     dragging: bool,
+    scroll_drag: Option<ScrollDrag>,
     focus_diff: bool,
     diff_cursor: usize,
     menu_cursor: usize,
@@ -73,6 +96,7 @@ impl App {
             anchor: None,
             end: None,
             dragging: false,
+            scroll_drag: None,
             focus_diff: false,
             diff_cursor: 0,
             menu_cursor: 0,
@@ -141,7 +165,11 @@ impl App {
             return;
         }
         self.last_refresh = Instant::now();
-        if self.confirm.is_some() || self.dragging || self.menu.is_some() {
+        if self.confirm.is_some()
+            || self.dragging
+            || self.scroll_drag.is_some()
+            || self.menu.is_some()
+        {
             return;
         }
         let files = match self.repo.status() {
@@ -187,6 +215,19 @@ impl App {
             _ => vec![],
         }
     }
+    fn selected_diff_text(&self) -> Result<String, String> {
+        let diff = self.diff.as_ref().ok_or("No diff selected")?;
+        let selected = self.selected();
+        if selected.is_empty() {
+            return Err("Select diff lines first".into());
+        }
+        Ok(selected
+            .into_iter()
+            .filter_map(|i| diff.rows.get(i))
+            .map(|row| row.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
     fn shortcuts(&self) -> Vec<(&'static str, KeyCode)> {
         if self.confirm.is_some() {
             return vec![
@@ -213,6 +254,9 @@ impl App {
             ("↑↓ Move", KeyCode::Down),
         ];
         if let Some(file) = self.entry() {
+            if self.focus_diff {
+                keys.push(("y Copy lines", KeyCode::Char('y')));
+            }
             if self.focus_diff
                 && file.code == 'M'
                 && matches!(file.area, Area::Modified | Area::Staged)
@@ -261,8 +305,32 @@ impl App {
             }
         }
     }
+    fn diff_row_heights(&self) -> Vec<usize> {
+        let width = self.diff_rect.width.saturating_sub(2).max(1);
+        self.diff
+            .as_ref()
+            .map(|diff| {
+                diff.rows
+                    .iter()
+                    .map(|row| {
+                        Paragraph::new(row.text.as_str())
+                            .wrap(Wrap { trim: false })
+                            .line_count(width)
+                            .max(1)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn diff_row_at(&self, visual_row: usize) -> Option<usize> {
+        let mut start = 0;
+        self.diff_row_heights().iter().position(|height| {
+            start += height;
+            visual_row < start
+        })
+    }
     fn scroll_diff(&mut self, down: bool, amount: usize) {
-        let count = self.diff.as_ref().map(|d| d.rows.len()).unwrap_or(0);
+        let count: usize = self.diff_row_heights().iter().sum();
         let visible = self.diff_rect.height.saturating_sub(2) as usize;
         let max = count.saturating_sub(visible);
         self.scroll = if down {
@@ -270,6 +338,62 @@ impl App {
         } else {
             self.scroll.saturating_sub(amount)
         };
+    }
+    fn scroll_geometry(&self, pane: Pane) -> Option<ScrollGeometry> {
+        let (rect, count, position) = match pane {
+            Pane::Files => (self.files_rect, self.file_rows().len(), self.file_scroll),
+            Pane::Diff => (
+                self.diff_rect,
+                self.diff_row_heights().iter().sum(),
+                self.scroll,
+            ),
+        };
+        let viewport = rect.height.saturating_sub(2) as usize;
+        let max_scroll = count.saturating_sub(viewport);
+        // The rendered bar has an arrow at either end of the pane's inner height.
+        let track_len = rect.height.saturating_sub(4);
+        if max_scroll == 0 || track_len == 0 {
+            return None;
+        }
+        let total = (max_scroll + viewport) as f64;
+        let start = ((position.min(max_scroll) as f64 * track_len as f64 / total).round() as u16)
+            .min(track_len - 1);
+        let end =
+            (((position.min(max_scroll) + viewport) as f64 * track_len as f64 / total).round()
+                as u16)
+                .min(track_len);
+        Some(ScrollGeometry {
+            rect,
+            track_top: rect.y + 2,
+            track_len,
+            thumb_start: start,
+            thumb_len: end.saturating_sub(start).max(1),
+            max_scroll,
+        })
+    }
+    fn set_scroll(&mut self, pane: Pane, position: usize) {
+        if let Some(geometry) = self.scroll_geometry(pane) {
+            let position = position.min(geometry.max_scroll);
+            match pane {
+                Pane::Files => self.file_scroll = position,
+                Pane::Diff => self.scroll = position,
+            }
+        }
+    }
+    fn drag_scrollbar(&mut self, drag: ScrollDrag, row: u16) {
+        if let Some(g) = self.scroll_geometry(drag.pane) {
+            let available = g.track_len.saturating_sub(g.thumb_len);
+            let start = row
+                .saturating_sub(g.track_top)
+                .saturating_sub(drag.grab_offset)
+                .min(available);
+            let position = if available == 0 {
+                0
+            } else {
+                (start as usize * g.max_scroll + available as usize / 2) / available as usize
+            };
+            self.set_scroll(drag.pane, position);
+        }
     }
     fn shortcut_positions(&self, width: u16) -> Vec<(String, KeyCode, u16, u16)> {
         let mut result = Vec::new();
@@ -315,11 +439,13 @@ impl App {
             self.end = None;
         }
         let height = self.diff_rect.height.saturating_sub(2).max(1) as usize;
-        if self.diff_cursor < self.scroll {
-            self.scroll = self.diff_cursor;
-        }
-        if self.diff_cursor >= self.scroll + height {
-            self.scroll = self.diff_cursor + 1 - height;
+        let heights = self.diff_row_heights();
+        let start: usize = heights.iter().take(self.diff_cursor).sum();
+        let end = start + heights[self.diff_cursor];
+        if start < self.scroll {
+            self.scroll = start;
+        } else if end > self.scroll + height {
+            self.scroll = start.max(end.saturating_sub(height));
         }
     }
     fn run_action(&mut self, action: Action) {
@@ -375,22 +501,31 @@ impl App {
             Action::Delete => {
                 std::fs::remove_file(self.repo.root.join(&file.path)).map_err(|e| e.to_string())
             }
-            Action::CopyPath => {
-                let encoded = STANDARD.encode(file.path.as_bytes());
-                let _ = write!(io::stdout(), "\x1b]52;c;{}\x07", encoded);
-                let _ = io::stdout().flush();
-                Ok(())
+            Action::CopyPath | Action::CopyLines => {
+                let content = if matches!(action, Action::CopyPath) {
+                    Ok(file.path.clone())
+                } else {
+                    self.selected_diff_text()
+                };
+                content.and_then(|content| {
+                    let encoded = STANDARD.encode(content.as_bytes());
+                    write!(io::stdout(), "\x1b]52;c;{}\x07", encoded)
+                        .and_then(|_| io::stdout().flush())
+                        .map_err(|e| e.to_string())
+                })
             }
         };
         match result {
             Ok(()) => {
                 self.notice = if matches!(action, Action::CopyPath) {
                     "Path copied"
+                } else if matches!(action, Action::CopyLines) {
+                    "Selected lines copied"
                 } else {
                     "Done"
                 }
                 .into();
-                if !matches!(action, Action::CopyPath) {
+                if !matches!(action, Action::CopyPath | Action::CopyLines) {
                     if let Err(e) = self.refresh() {
                         self.notice = e;
                     }
@@ -403,6 +538,7 @@ impl App {
         let mut v = vec![];
         if let Some(f) = self.entry() {
             if diff {
+                v.push(("Copy selected lines".into(), Action::CopyLines));
                 if f.code == 'M' {
                     match f.area {
                         Area::Modified => {
@@ -477,6 +613,12 @@ impl App {
             }
             return;
         }
+        if k.modifiers.contains(KeyModifiers::CONTROL) {
+            if k.code == KeyCode::Char('c') && self.focus_diff {
+                self.run_action(Action::CopyLines);
+            }
+            return;
+        }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.focus_diff = !self.focus_diff,
@@ -533,7 +675,11 @@ impl App {
             }),
             KeyCode::Char('a') => self.run_action(Action::StageFile),
             KeyCode::Char('d') => self.run_action(Action::Delete),
-            KeyCode::Char('y') => self.run_action(Action::CopyPath),
+            KeyCode::Char('y') => self.run_action(if self.focus_diff {
+                Action::CopyLines
+            } else {
+                Action::CopyPath
+            }),
             KeyCode::Down | KeyCode::Char('j') if self.focus_diff => {
                 self.move_diff(true, k.modifiers.contains(KeyModifiers::SHIFT))
             }
@@ -587,6 +733,14 @@ impl App {
             }
             return;
         }
+        if let Some(drag) = self.scroll_drag {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => self.drag_scrollbar(drag, m.row),
+                MouseEventKind::Up(MouseButton::Left) => self.scroll_drag = None,
+                _ => {}
+            }
+            return;
+        }
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let footer = self.footer_rect;
             if m.row > footer.y && m.row < footer.bottom() {
@@ -612,6 +766,58 @@ impl App {
                 return;
             }
         }
+        if matches!(
+            m.kind,
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
+        ) {
+            if inside(self.files_rect, m.column, m.row) {
+                self.focus_diff = false;
+                self.edit_message = false;
+            } else if inside(self.diff_rect, m.column, m.row) {
+                self.focus_diff = true;
+                self.edit_message = false;
+            }
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            for pane in [Pane::Files, Pane::Diff] {
+                if let Some(g) = self.scroll_geometry(pane) {
+                    if m.column == g.rect.right().saturating_sub(1)
+                        && m.row > g.rect.y
+                        && m.row < g.rect.bottom().saturating_sub(1)
+                    {
+                        if m.row == g.rect.y + 1 {
+                            let position = match pane {
+                                Pane::Files => self.file_scroll,
+                                Pane::Diff => self.scroll,
+                            };
+                            self.set_scroll(pane, position.saturating_sub(1));
+                        } else if m.row == g.rect.bottom().saturating_sub(2) {
+                            let position = match pane {
+                                Pane::Files => self.file_scroll,
+                                Pane::Diff => self.scroll,
+                            };
+                            self.set_scroll(pane, position.saturating_add(1));
+                        } else {
+                            let thumb_top = g.track_top + g.thumb_start;
+                            let offset = if m.row >= thumb_top && m.row < thumb_top + g.thumb_len {
+                                m.row - thumb_top
+                            } else {
+                                g.thumb_len / 2
+                            };
+                            let drag = ScrollDrag {
+                                pane,
+                                grab_offset: offset,
+                            };
+                            if !(m.row >= thumb_top && m.row < thumb_top + g.thumb_len) {
+                                self.drag_scrollbar(drag, m.row);
+                            }
+                            self.scroll_drag = Some(drag);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         if contains(self.files_rect, m.column, m.row) {
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left)
@@ -635,25 +841,34 @@ impl App {
                 _ => {}
             }
         } else if contains(self.diff_rect, m.column, m.row) {
-            let row = self.scroll + (m.row - self.diff_rect.y - 1) as usize;
+            let visual_row = self.scroll + (m.row - self.diff_rect.y - 1) as usize;
+            let row = self.diff_row_at(visual_row);
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.focus_diff = true;
-                    self.diff_cursor = row;
-                    self.anchor = Some(row);
-                    self.end = Some(row);
-                    self.dragging = true
+                    if let Some(row) = row {
+                        self.diff_cursor = row;
+                        self.anchor = Some(row);
+                        self.end = Some(row);
+                        self.dragging = true;
+                    }
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.dragging => self.end = Some(row),
+                MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                    if let Some(row) = row {
+                        self.end = Some(row);
+                    }
+                }
                 MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
                 MouseEventKind::Down(MouseButton::Right) => {
-                    self.focus_diff = true;
-                    self.diff_cursor = row;
-                    if self.anchor.is_none() {
-                        self.anchor = Some(row);
-                        self.end = Some(row)
+                    if let Some(row) = row {
+                        self.focus_diff = true;
+                        self.diff_cursor = row;
+                        if self.anchor.is_none() {
+                            self.anchor = Some(row);
+                            self.end = Some(row)
+                        }
+                        self.open_menu(m.column, m.row, true)
                     }
-                    self.open_menu(m.column, m.row, true)
                 }
                 MouseEventKind::ScrollDown => self.scroll_diff(true, 3),
                 MouseEventKind::ScrollUp => self.scroll_diff(false, 3),
@@ -666,6 +881,9 @@ impl App {
 }
 fn contains(r: Rect, x: u16, y: u16) -> bool {
     x > r.x && x < r.right().saturating_sub(1) && y > r.y && y < r.bottom().saturating_sub(1)
+}
+fn inside(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
 }
 fn ui(f: &mut Frame, app: &mut App) {
     let full = f.area();
@@ -693,6 +911,9 @@ fn ui(f: &mut Frame, app: &mut App) {
         .split(vertical[1]);
     app.files_rect = columns[0];
     app.diff_rect = columns[1];
+    let diff_height = app.diff_rect.height.saturating_sub(2) as usize;
+    let diff_length: usize = app.diff_row_heights().iter().sum();
+    app.scroll = app.scroll.min(diff_length.saturating_sub(diff_height));
     let entries = app.file_rows();
     let labels: Vec<ListItem> = entries
         .iter()
@@ -747,8 +968,10 @@ fn ui(f: &mut Frame, app: &mut App) {
         let mut bar = ScrollbarState::new(
             entries
                 .len()
-                .saturating_sub(columns[0].height.saturating_sub(2) as usize),
+                .saturating_sub(columns[0].height.saturating_sub(2) as usize)
+                + 1,
         )
+        .viewport_content_length(columns[0].height.saturating_sub(2) as usize)
         .position(app.file_scroll);
         f.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight),
@@ -764,6 +987,9 @@ fn ui(f: &mut Frame, app: &mut App) {
         .map(|x| x.path.as_str())
         .unwrap_or("Select a file");
     let mut rendered: Vec<Line> = Vec::new();
+    let heights = app.diff_row_heights();
+    let first = app.diff_row_at(app.scroll).unwrap_or(0);
+    let offset = app.scroll.saturating_sub(heights.iter().take(first).sum());
     if let Some(diff) = &app.diff {
         let extension = std::path::Path::new(filename)
             .extension()
@@ -784,8 +1010,8 @@ fn ui(f: &mut Frame, app: &mut App) {
             .rows
             .iter()
             .enumerate()
-            .skip(app.scroll)
-            .take(columns[1].height.saturating_sub(2) as usize)
+            .skip(first)
+            .take(columns[1].height.saturating_sub(2) as usize + 1)
         {
             let selected = range.map(|(a, b)| i >= a && i <= b).unwrap_or(false);
             let prefix = row.text.chars().next().unwrap_or(' ');
@@ -860,17 +1086,22 @@ fn ui(f: &mut Frame, app: &mut App) {
         }
     }
     f.render_widget(
-        Paragraph::new(rendered).block(Block::bordered().title(format!(
-            " Diff · {} · drag to select · right-click ",
-            filename
-        ))),
+        Paragraph::new(rendered)
+            .wrap(Wrap { trim: false })
+            .scroll((offset.min(u16::MAX as usize) as u16, 0))
+            .block(Block::bordered().title(format!(
+                " Diff · {} · drag to select · right-click ",
+                filename
+            ))),
         columns[1],
     );
-    if let Some(diff) = &app.diff {
+    if app.diff.is_some() {
         let visible = columns[1].height.saturating_sub(2) as usize;
-        if diff.rows.len() > visible {
-            let mut bar =
-                ScrollbarState::new(diff.rows.len().saturating_sub(visible)).position(app.scroll);
+        let count: usize = heights.iter().sum();
+        if count > visible {
+            let mut bar = ScrollbarState::new(count.saturating_sub(visible) + 1)
+                .viewport_content_length(visible)
+                .position(app.scroll);
             f.render_stateful_widget(
                 Scrollbar::new(ScrollbarOrientation::VerticalRight),
                 columns[1].inner(Margin {
@@ -1003,6 +1234,50 @@ mod ui_tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     #[test]
+    fn wrapped_diff_continuation_selects_original_line() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-wrap-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            path.join("long"),
+            format!("{}ENDMARKER\n", "word ".repeat(40)),
+        )
+        .unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert!(app.diff_row_heights()[0] > 1);
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.diff_rect.x + 2,
+            row: app.diff_rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(app.anchor, Some(0));
+        app.scroll_diff(true, 1000);
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        let content: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(content.contains("ENDMARKER"));
+    }
+    #[test]
     fn mouse_drag_selects_lines_and_stages_only_selection() {
         let path = std::env::temp_dir().join(format!(
             "git-soda-ui-{}-{}",
@@ -1051,6 +1326,7 @@ mod ui_tests {
         app.diff_cursor = removed;
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
         assert_eq!(app.selected(), (removed..=added).collect::<Vec<_>>());
+        assert_eq!(app.selected_diff_text().unwrap(), "-old\n+new");
         let mouse = |kind, row| MouseEvent {
             kind,
             column: app.diff_rect.x + 3,
@@ -1088,5 +1364,82 @@ mod ui_tests {
         let offset = app.file_scroll;
         term.draw(|frame| ui(frame, &mut app)).unwrap();
         assert_eq!(app.file_scroll, offset);
+
+        // Clicking an empty part of either pane changes keyboard focus.
+        let event = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(event(
+            MouseEventKind::Down(MouseButton::Left),
+            app.files_rect.x + 1,
+            app.files_rect.y,
+        ));
+        assert!(!app.focus_diff);
+        app.mouse(event(
+            MouseEventKind::Down(MouseButton::Left),
+            app.diff_rect.x + 1,
+            app.diff_rect.y,
+        ));
+        assert!(app.focus_diff);
+
+        // Drag the file scrollbar from its thumb to the bottom, even outside the pane.
+        app.file_scroll = 0;
+        let g = app.scroll_geometry(Pane::Files).unwrap();
+        let x = g.rect.right() - 1;
+        let start = g.track_top + g.thumb_start;
+        app.mouse(event(MouseEventKind::Down(MouseButton::Left), x, start));
+        app.mouse(event(
+            MouseEventKind::Drag(MouseButton::Left),
+            x + 2,
+            g.rect.bottom() + 2,
+        ));
+        app.mouse(event(
+            MouseEventKind::Up(MouseButton::Left),
+            x + 2,
+            g.rect.bottom() + 2,
+        ));
+        assert_eq!(app.file_scroll, g.max_scroll);
+        assert!(!app.focus_diff);
+        assert!(app.scroll_drag.is_none());
+
+        // A diff scrollbar moves independently and doesn't select diff lines.
+        fs::write(
+            path.join("a"),
+            (0..100)
+                .map(|i| format!("changed {i}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        app.refresh().unwrap();
+        app.file = app
+            .files
+            .iter()
+            .position(|f| f.path == "a" && f.area == Area::Modified)
+            .unwrap();
+        app.load_diff();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        let g = app.scroll_geometry(Pane::Diff).unwrap();
+        let x = g.rect.right() - 1;
+        app.mouse(event(
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            g.track_top + g.thumb_start,
+        ));
+        app.mouse(event(
+            MouseEventKind::Drag(MouseButton::Left),
+            x,
+            g.rect.bottom() + 1,
+        ));
+        app.mouse(event(
+            MouseEventKind::Up(MouseButton::Left),
+            x,
+            g.rect.bottom() + 1,
+        ));
+        assert_eq!(app.scroll, g.max_scroll);
+        assert!(app.focus_diff);
+        assert!(app.anchor.is_none());
     }
 }

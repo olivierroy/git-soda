@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 crossterm = "0.28"
-ratatui = "0.29"
+ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 unicode-width = "0.2"
 base64 = "0.23"

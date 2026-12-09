@@ -16,11 +16,11 @@ To build without installing, run `cargo build --release --locked` and use `targe
 
 ## Review
 
-- Click a file; drag over the changed diff lines to select them. Selected lines have a blue background.
+- Click a file; drag over the changed diff lines to select them. Selected lines have a blue background. Press `Ctrl+C` or `y`, or right-click and choose Copy selected lines, to copy them with their diff prefixes. Clipboard access requires terminal support for OSC 52.
 - Click **Stage**, **Unstage** or **Revert** in the bottom bar, or right-click for the actions menu. Revert changes the working tree and asks for confirmation.
 - Right-click a file to stage or unstage it, copy its relative path, or delete it (with confirmation). Modified files also have a whole-file revert action.
 - Click the commit message box, type a subject, press Enter, then click **Commit**. Only staged changes are committed.
-- Scroll the file and diff panes with the mouse wheel; visible scrollbars indicate position. `Tab` switches keyboard focus between files and the diff. Arrow keys move, `Space` selects a line, and `Shift` + arrow extends a selection. `s` stages or unstages the current file or selected lines, depending on focus; `x` reverts the file or selection after confirmation. The shortcut bar changes with the active pane, file and dialog, and its actions can also be clicked. `r` refreshes and `q` quits.
+- Scroll the file and diff panes with the mouse wheel or drag their scrollbars. Click either pane or press `Tab` to switch keyboard focus between files and the diff. Arrow keys move, `Space` selects a line, and `Shift` + arrow extends a selection. `s` stages or unstages the current file or selected lines, depending on focus; `x` reverts the file or selection after confirmation. The shortcut bar changes with the active pane, file and dialog, and its actions can also be clicked. `r` refreshes and `q` quits.
 
 Clipboard copying uses the terminal's OSC 52 support.
 
