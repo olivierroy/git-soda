@@ -19,9 +19,12 @@ use ratatui::{
 use std::{
     io::{self, Write},
     path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
     time::{Duration, Instant},
 };
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -34,6 +37,7 @@ enum Action {
     RevertFile,
     CopyPath,
     CopyLines,
+    Amend,
 }
 type Menu = (u16, u16, Vec<(String, Action)>);
 
@@ -76,15 +80,24 @@ struct App {
     diff_rect: Rect,
     footer_rect: Rect,
     commit_rect: Rect,
+    confirm_rect: Rect,
     menu: Option<Menu>,
+    menu_rect: Rect,
     confirm: Option<(String, Action)>,
     message: String,
+    message_cursor: usize,
     edit_message: bool,
+    amend_message: Option<(String, String, String)>,
     notice: String,
+    error: Option<String>,
+    error_scroll: u16,
+    help_open: bool,
+    help_scroll: u16,
     quit: bool,
     syntax: SyntaxSet,
     themes: ThemeSet,
     last_refresh: Instant,
+    commit_work: Option<(Receiver<Result<Vec<u8>, String>>, bool, Instant)>,
 }
 impl App {
     fn new(repo: Repo) -> Result<Self, String> {
@@ -106,18 +119,32 @@ impl App {
             diff_rect: Rect::default(),
             footer_rect: Rect::default(),
             commit_rect: Rect::default(),
+            confirm_rect: Rect::default(),
             menu: None,
+            menu_rect: Rect::default(),
             confirm: None,
             message: String::new(),
+            message_cursor: 0,
             edit_message: false,
+            amend_message: None,
             notice: "Select a file, then drag over changed lines. Right-click for actions.".into(),
+            error: None,
+            error_scroll: 0,
+            help_open: false,
+            help_scroll: 0,
             quit: false,
             syntax: SyntaxSet::load_defaults_newlines(),
             themes: ThemeSet::load_defaults(),
             last_refresh: Instant::now(),
+            commit_work: None,
         };
         s.refresh()?;
         Ok(s)
+    }
+    fn show_error(&mut self, message: String) {
+        self.notice = format!("Error: {message}");
+        self.error = Some(message);
+        self.error_scroll = 0;
     }
     fn entry(&self) -> Option<&FileEntry> {
         self.files.get(self.file)
@@ -161,6 +188,9 @@ impl App {
         Ok(())
     }
     fn poll_changes(&mut self) {
+        if self.commit_work.is_some() {
+            return;
+        }
         if self.last_refresh.elapsed() < Duration::from_secs(2) {
             return;
         }
@@ -215,6 +245,33 @@ impl App {
             _ => vec![],
         }
     }
+    fn action_rows(&self) -> Vec<usize> {
+        let selected = self.selected();
+        if !selected.is_empty() {
+            return selected;
+        }
+        let Some(diff) = &self.diff else {
+            return vec![];
+        };
+        let mut hunk = None;
+        for (index, row) in diff.rows.iter().enumerate() {
+            if row.text.starts_with("@@ ") {
+                hunk = Some(hunk.map_or(0, |h| h + 1));
+            }
+            if index == self.diff_cursor {
+                break;
+            }
+        }
+        match hunk {
+            Some(h) => diff
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, row)| (row.hunk == Some(h)).then_some(i))
+                .collect(),
+            None => vec![],
+        }
+    }
     fn selected_diff_text(&self) -> Result<String, String> {
         let diff = self.diff.as_ref().ok_or("No diff selected")?;
         let selected = self.selected();
@@ -244,12 +301,13 @@ impl App {
         }
         if self.edit_message {
             return vec![
-                ("Enter Finish", KeyCode::Enter),
+                ("Enter Commit", KeyCode::Enter),
                 ("Esc Close", KeyCode::Esc),
                 ("Backspace Delete", KeyCode::Backspace),
             ];
         }
         let mut keys = vec![
+            ("? All shortcuts", KeyCode::Char('?')),
             ("Tab Switch pane", KeyCode::Tab),
             ("↑↓ Move", KeyCode::Down),
         ];
@@ -264,10 +322,31 @@ impl App {
                 keys.push(("Space Select", KeyCode::Char(' ')));
                 keys.push(("Shift+↑↓ Extend", KeyCode::Down));
                 if file.area == Area::Staged {
-                    keys.push(("s Unstage lines", KeyCode::Char('s')));
+                    keys.push((
+                        if self.selected().is_empty() {
+                            "s Unstage hunk"
+                        } else {
+                            "s Unstage lines"
+                        },
+                        KeyCode::Char('s'),
+                    ));
                 } else {
-                    keys.push(("s Stage lines", KeyCode::Char('s')));
-                    keys.push(("x Revert lines", KeyCode::Char('x')));
+                    keys.push((
+                        if self.selected().is_empty() {
+                            "s Stage hunk"
+                        } else {
+                            "s Stage lines"
+                        },
+                        KeyCode::Char('s'),
+                    ));
+                    keys.push((
+                        if self.selected().is_empty() {
+                            "x Revert hunk"
+                        } else {
+                            "x Revert lines"
+                        },
+                        KeyCode::Char('x'),
+                    ));
                 }
             } else if !self.focus_diff {
                 if file.area == Area::Staged {
@@ -285,6 +364,7 @@ impl App {
         keys.extend([
             ("m Message", KeyCode::Char('m')),
             ("c Commit", KeyCode::Char('c')),
+            ("A Amend", KeyCode::Char('A')),
             ("r Refresh", KeyCode::Char('r')),
             ("q Quit", KeyCode::Char('q')),
         ]);
@@ -449,12 +529,52 @@ impl App {
         }
     }
     fn run_action(&mut self, action: Action) {
+        if matches!(action, Action::Amend) {
+            if self.amend_message.is_some() {
+                if self.message.trim().is_empty() {
+                    self.notice = "Enter a commit subject".into();
+                    self.message_cursor = self.message.len();
+                    self.edit_message = true;
+                    return;
+                }
+                self.confirm = Some(("Amend the last commit with staged changes?".into(), action));
+                return;
+            }
+            match self.repo.git(&["log", "-1", "--format=%B"], None) {
+                Ok(bytes) => {
+                    let original = String::from_utf8_lossy(&bytes).into_owned();
+                    let (subject, body) = original.split_once('\n').unwrap_or((&original, ""));
+                    let base = match self
+                        .repo
+                        .git(&["rev-parse", "--verify", "HEAD^"], None)
+                        .or_else(|_| self.repo.git(&["mktree"], Some(b"")))
+                    {
+                        Ok(base) => String::from_utf8_lossy(&base).trim().to_owned(),
+                        Err(e) => {
+                            self.notice = format!("Error: {e}");
+                            return;
+                        }
+                    };
+                    self.repo.amend_base = Some(base);
+                    let draft = std::mem::replace(&mut self.message, subject.to_owned());
+                    self.amend_message = Some((subject.to_owned(), body.to_owned(), draft));
+                    self.edit_message = false;
+                    self.focus_diff = false;
+                    if let Err(e) = self.refresh() {
+                        self.notice = e;
+                    }
+                }
+                Err(_) => self.notice = "No previous commit to amend".into(),
+            }
+            return;
+        }
         let Some(file) = self.entry().cloned() else {
             self.notice = "Select a file first".into();
             return;
         };
         if matches!(action, Action::Revert | Action::Delete | Action::RevertFile) {
             let label = match action {
+                Action::Revert if self.selected().is_empty() => "Revert current hunk in",
                 Action::Revert => "Revert selected lines in",
                 Action::Delete => "Delete from disk",
                 _ => "Discard all unstaged changes in",
@@ -467,8 +587,83 @@ impl App {
         }
         self.perform(action, &file);
     }
+    fn perform_confirmed(&mut self, action: Action) {
+        if matches!(action, Action::Amend) {
+            let (subject, body, _) = self.amend_message.take().expect("amend editor state");
+            self.repo.amend_base = None;
+            let (args, input) = if self.message == subject {
+                (
+                    vec![
+                        "commit".into(),
+                        "--amend".into(),
+                        "--allow-empty".into(),
+                        "--no-edit".into(),
+                    ],
+                    None,
+                )
+            } else {
+                let message = format!("{}\n{}", self.message, body);
+                (
+                    vec![
+                        "commit".into(),
+                        "--amend".into(),
+                        "--allow-empty".into(),
+                        "-F".into(),
+                        "-".into(),
+                    ],
+                    Some(message.into_bytes()),
+                )
+            };
+            self.start_commit(args, input, true);
+        } else if let Some(file) = self.entry().cloned() {
+            self.perform(action, &file);
+        }
+    }
+    fn start_commit(&mut self, args: Vec<String>, input: Option<Vec<u8>>, amend: bool) {
+        let repo = Repo {
+            root: self.repo.root.clone(),
+            amend_base: None,
+        };
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = sender.send(repo.git(&args, input.as_deref()));
+        });
+        self.commit_work = Some((receiver, amend, Instant::now()));
+    }
+    fn poll_commit(&mut self) {
+        let Some((receiver, amend, _)) = &self.commit_work else {
+            return;
+        };
+        let amend = *amend;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("Commit worker stopped unexpectedly".into()),
+        };
+        self.commit_work = None;
+        match result {
+            Ok(_) => {
+                self.message.clear();
+                self.notice = if amend {
+                    "Amended last commit"
+                } else {
+                    "Committed staged changes"
+                }
+                .into();
+                if let Err(e) = self.refresh() {
+                    self.notice = e;
+                }
+            }
+            Err(e) => self.show_error(e),
+        }
+    }
     fn perform(&mut self, action: Action, file: &FileEntry) {
+        let line_action = matches!(action, Action::Stage | Action::Unstage | Action::Revert);
+        let previous_scroll = self.scroll;
+        let previous_cursor = self.diff_cursor;
         let result = match action {
+            Action::Amend => unreachable!("amend is handled separately"),
             Action::Stage | Action::Unstage | Action::Revert => {
                 let op = match action {
                     Action::Stage => Operation::Stage,
@@ -476,7 +671,7 @@ impl App {
                     _ => Operation::Revert,
                 };
                 match &self.diff {
-                    Some(d) => self.repo.apply_lines(file, d, &self.selected(), op),
+                    Some(d) => self.repo.apply_lines(file, d, &self.action_rows(), op),
                     None => Err("No diff selected".into()),
                 }
             }
@@ -486,7 +681,12 @@ impl App {
                     .repo
                     .git(&["rev-parse", "--verify", "HEAD"], None)
                     .is_ok();
-                if has_head {
+                if let Some(base) = &self.repo.amend_base {
+                    self.repo.git(
+                        &["restore", "--staged", "--source", base, "--", &file.path],
+                        None,
+                    )
+                } else if has_head {
                     self.repo
                         .git(&["restore", "--staged", "--", &file.path], None)
                 } else {
@@ -528,24 +728,64 @@ impl App {
                 if !matches!(action, Action::CopyPath | Action::CopyLines) {
                     if let Err(e) = self.refresh() {
                         self.notice = e;
+                    } else if line_action
+                        && self
+                            .entry()
+                            .is_some_and(|entry| entry.path == file.path && entry.area == file.area)
+                    {
+                        let count: usize = self.diff_row_heights().iter().sum();
+                        let visible = self.diff_rect.height.saturating_sub(2) as usize;
+                        self.scroll = previous_scroll.min(count.saturating_sub(visible));
+                        self.diff_cursor = previous_cursor.min(
+                            self.diff
+                                .as_ref()
+                                .map_or(0, |diff| diff.rows.len().saturating_sub(1)),
+                        );
                     }
                 }
             }
-            Err(e) => self.notice = format!("Error: {e}"),
+            Err(e) => self.show_error(e),
         }
     }
     fn menu_items(&self, diff: bool) -> Vec<(String, Action)> {
         let mut v = vec![];
         if let Some(f) = self.entry() {
             if diff {
-                v.push(("Copy selected lines".into(), Action::CopyLines));
+                let selected = !self.selected().is_empty();
+                if selected {
+                    v.push(("Copy selected lines".into(), Action::CopyLines));
+                }
                 if f.code == 'M' {
                     match f.area {
                         Area::Modified => {
-                            v.push(("Stage selected lines".into(), Action::Stage));
-                            v.push(("Revert selected lines…".into(), Action::Revert));
+                            v.push((
+                                if selected {
+                                    "Stage selected lines"
+                                } else {
+                                    "Stage current hunk"
+                                }
+                                .into(),
+                                Action::Stage,
+                            ));
+                            v.push((
+                                if selected {
+                                    "Revert selected lines…"
+                                } else {
+                                    "Revert current hunk…"
+                                }
+                                .into(),
+                                Action::Revert,
+                            ));
                         }
-                        Area::Staged => v.push(("Unstage selected lines".into(), Action::Unstage)),
+                        Area::Staged => v.push((
+                            if selected {
+                                "Unstage selected lines"
+                            } else {
+                                "Unstage current hunk"
+                            }
+                            .into(),
+                            Action::Unstage,
+                        )),
                         _ => {}
                     }
                 }
@@ -566,11 +806,46 @@ impl App {
         v
     }
     fn key(&mut self, k: KeyEvent) {
-        if let Some((_, a)) = self.confirm.take() {
-            if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
-                if let Some(f) = self.entry().cloned() {
-                    self.perform(a, &f)
+        if self.commit_work.is_some() {
+            return;
+        }
+        if self.error.is_some() {
+            match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.error = None,
+                KeyCode::Down => self.error_scroll = self.error_scroll.saturating_add(1),
+                KeyCode::Up => self.error_scroll = self.error_scroll.saturating_sub(1),
+                KeyCode::PageDown => self.error_scroll = self.error_scroll.saturating_add(10),
+                KeyCode::PageUp => self.error_scroll = self.error_scroll.saturating_sub(10),
+                _ => {}
+            }
+            return;
+        }
+        if self.help_open {
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => self.help_open = false,
+                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                _ => {}
+            }
+            return;
+        }
+        if let Some((_, a)) = self.confirm.clone() {
+            match k.code {
+                KeyCode::Char('y' | 'Y') => {
+                    self.confirm = None;
+                    self.perform_confirmed(a);
                 }
+                KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                    self.confirm = None;
+                    if matches!(a, Action::Amend) {
+                        if let Some((_, _, draft)) = self.amend_message.take() {
+                            self.message = draft;
+                            self.repo.amend_base = None;
+                            let _ = self.refresh();
+                        }
+                    }
+                }
+                _ => {}
             }
             return;
         }
@@ -601,13 +876,58 @@ impl App {
         }
         if self.edit_message {
             match k.code {
-                KeyCode::Esc => self.edit_message = false,
-                KeyCode::Enter => self.edit_message = false,
-                KeyCode::Backspace => {
-                    self.message.pop();
+                KeyCode::Esc => {
+                    self.edit_message = false;
+                    if let Some((_, _, draft)) = self.amend_message.take() {
+                        self.message = draft;
+                        self.repo.amend_base = None;
+                        let _ = self.refresh();
+                    }
+                }
+                KeyCode::Tab if self.amend_message.is_some() => {
+                    self.edit_message = false;
+                    self.focus_diff = false;
+                }
+                KeyCode::Enter => {
+                    if self.message.trim().is_empty() {
+                        self.notice = "Enter a commit message first".into();
+                    } else if self.amend_message.is_some() {
+                        self.edit_message = false;
+                        self.run_action(Action::Amend);
+                    } else if !self.files.iter().any(|f| f.area == Area::Staged) {
+                        self.notice = "Nothing staged; choose files or lines first".into();
+                    } else {
+                        self.edit_message = false;
+                        self.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+                    }
+                }
+                KeyCode::Home => self.message_cursor = 0,
+                KeyCode::End => self.message_cursor = self.message.len(),
+                KeyCode::Left => {
+                    self.message_cursor = self.message[..self.message_cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(i, _)| i);
+                }
+                KeyCode::Right => {
+                    if let Some(c) = self.message[self.message_cursor..].chars().next() {
+                        self.message_cursor += c.len_utf8();
+                    }
+                }
+                KeyCode::Backspace if self.message_cursor > 0 => {
+                    let previous = self.message[..self.message_cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(i, _)| i);
+                    self.message.drain(previous..self.message_cursor);
+                    self.message_cursor = previous;
+                }
+                KeyCode::Delete if self.message_cursor < self.message.len() => {
+                    self.message.remove(self.message_cursor);
                 }
                 KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.message.push(c)
+                    self.message.insert(self.message_cursor, c);
+                    self.message_cursor += c.len_utf8();
                 }
                 _ => {}
             }
@@ -620,6 +940,17 @@ impl App {
             return;
         }
         match k.code {
+            KeyCode::Esc if self.amend_message.is_some() => {
+                if let Some((_, _, draft)) = self.amend_message.take() {
+                    self.message = draft;
+                    self.repo.amend_base = None;
+                }
+                let _ = self.refresh();
+            }
+            KeyCode::Char('?') => {
+                self.help_open = true;
+                self.help_scroll = 0;
+            }
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Tab => self.focus_diff = !self.focus_diff,
             KeyCode::Char(' ') if self.focus_diff => {
@@ -636,21 +967,23 @@ impl App {
                     self.notice = e
                 }
             }
-            KeyCode::Char('m') => self.edit_message = true,
+            KeyCode::Char('m') => {
+                self.message_cursor = self.message.len();
+                self.edit_message = true;
+            }
+            KeyCode::Char('A') => self.run_action(Action::Amend),
+            KeyCode::Char('c') if self.amend_message.is_some() => self.run_action(Action::Amend),
             KeyCode::Char('c') => {
                 if self.message.trim().is_empty() {
                     self.notice = "Enter a commit message first (m)".into()
                 } else if !self.files.iter().any(|f| f.area == Area::Staged) {
                     self.notice = "Nothing staged; choose files or lines first".into()
                 } else {
-                    match self.repo.git(&["commit", "-m", &self.message], None) {
-                        Ok(_) => {
-                            self.message.clear();
-                            self.notice = "Committed staged changes".into();
-                            let _ = self.refresh();
-                        }
-                        Err(e) => self.notice = e,
-                    }
+                    self.start_commit(
+                        vec!["commit".into(), "-m".into(), self.message.clone()],
+                        None,
+                        false,
+                    );
                 }
             }
             KeyCode::Char('s') => {
@@ -704,31 +1037,68 @@ impl App {
         }
     }
     fn mouse(&mut self, m: MouseEvent) {
+        if self.commit_work.is_some() {
+            return;
+        }
+        if self.error.is_some() {
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    self.error_scroll = self.error_scroll.saturating_add(1)
+                }
+                MouseEventKind::ScrollUp => self.error_scroll = self.error_scroll.saturating_sub(1),
+                MouseEventKind::Down(MouseButton::Left) => self.error = None,
+                _ => {}
+            }
+            return;
+        }
+        if self.help_open {
+            match m.kind {
+                MouseEventKind::ScrollDown => self.help_scroll = self.help_scroll.saturating_add(1),
+                MouseEventKind::ScrollUp => self.help_scroll = self.help_scroll.saturating_sub(1),
+                _ => {}
+            }
+            return;
+        }
         if let Some((_, action)) = self.confirm.clone() {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-                let w = width.saturating_sub(8).min(100);
-                let x = (width - w) / 2;
-                let y = height / 2 - 2;
-                if m.row == y + 3 && m.column >= x + 2 && m.column < x + 9 {
+                let (yes, cancel) = confirmation_buttons(self.confirm_rect);
+                if inside(yes, m.column, m.row) {
                     self.confirm = None;
-                    if let Some(file) = self.entry().cloned() {
-                        self.perform(action, &file)
+                    self.perform_confirmed(action);
+                } else if inside(cancel, m.column, m.row) {
+                    self.confirm = None;
+                    if matches!(action, Action::Amend) {
+                        if let Some((_, _, draft)) = self.amend_message.take() {
+                            self.message = draft;
+                            self.repo.amend_base = None;
+                            let _ = self.refresh();
+                        }
                     }
-                } else if m.row == y + 3 && m.column >= x + 12 && m.column < x + 21 {
-                    self.confirm = None;
                 }
             }
             return;
         }
-        if let Some((x, y, items)) = self.menu.clone() {
+        if let Some((_, _, items)) = self.menu.clone() {
+            let rect = self.menu_rect;
+            let item = if m.column > rect.x
+                && m.column < rect.right().saturating_sub(1)
+                && m.row > rect.y
+                && m.row < rect.bottom().saturating_sub(1)
+            {
+                let i = (m.row - rect.y - 1) as usize;
+                (i < items.len()).then_some(i)
+            } else {
+                None
+            };
+            if m.kind == MouseEventKind::Moved {
+                if let Some(i) = item {
+                    self.menu_cursor = i;
+                }
+            }
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 self.menu = None;
-                if m.column > x && m.column < x + 29 && m.row > y {
-                    let i = (m.row - y - 1) as usize;
-                    if let Some((_, a)) = items.get(i) {
-                        self.run_action(*a)
-                    }
+                if let Some(i) = item {
+                    self.run_action(items[i].1);
                 }
             }
             return;
@@ -746,14 +1116,19 @@ impl App {
             if m.row > footer.y && m.row < footer.bottom() {
                 let x = m.column.saturating_sub(footer.x);
                 let y = m.row - footer.y - 1;
-                if let Some((_, key, _, _)) = self
+                if let Some((label, key, _, _)) = self
                     .shortcut_positions(footer.width)
                     .into_iter()
                     .find(|(label, _, left, top)| {
                         *top == y && x >= *left && x < *left + label.chars().count() as u16
                     })
                 {
-                    self.key(KeyEvent::new(key, KeyModifiers::NONE));
+                    let modifiers = if label.contains("Shift+") {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::NONE
+                    };
+                    self.key(KeyEvent::new(key, modifiers));
                     return;
                 }
             }
@@ -762,6 +1137,7 @@ impl App {
                 && m.row >= self.commit_rect.y
                 && m.row < self.commit_rect.bottom()
             {
+                self.message_cursor = self.message.len();
                 self.edit_message = true;
                 return;
             }
@@ -863,10 +1239,6 @@ impl App {
                     if let Some(row) = row {
                         self.focus_diff = true;
                         self.diff_cursor = row;
-                        if self.anchor.is_none() {
-                            self.anchor = Some(row);
-                            self.end = Some(row)
-                        }
                         self.open_menu(m.column, m.row, true)
                     }
                 }
@@ -884,6 +1256,23 @@ fn contains(r: Rect, x: u16, y: u16) -> bool {
 }
 fn inside(r: Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+fn confirmation_buttons(rect: Rect) -> (Rect, Rect) {
+    let y = rect.bottom().saturating_sub(2);
+    (
+        Rect::new(
+            rect.x.saturating_add(2),
+            y,
+            7.min(rect.width.saturating_sub(2)),
+            1,
+        ),
+        Rect::new(
+            rect.x.saturating_add(12),
+            y,
+            12.min(rect.width.saturating_sub(12)),
+            1,
+        ),
+    )
 }
 fn ui(f: &mut Frame, app: &mut App) {
     let full = f.area();
@@ -907,8 +1296,9 @@ fn ui(f: &mut Frame, app: &mut App) {
             ),
         vertical[0],
     );
-    let columns = Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(vertical[1]);
+    let file_width = (full.width * 35 / 100).max(25).min(full.width / 2);
+    let columns =
+        Layout::horizontal([Constraint::Length(file_width), Constraint::Min(0)]).split(vertical[1]);
     app.files_rect = columns[0];
     app.diff_rect = columns[1];
     let diff_height = app.diff_rect.height.saturating_sub(2) as usize;
@@ -952,7 +1342,17 @@ fn ui(f: &mut Frame, app: &mut App) {
     *state.offset_mut() = app.file_scroll;
     f.render_stateful_widget(
         List::new(labels)
-            .block(Block::bordered().title(" Files · click / right-click "))
+            .block(
+                Block::bordered()
+                    .title(" Files · click / right-click ")
+                    .border_style(
+                        Style::default().fg(if !app.focus_diff && !app.edit_message {
+                            Color::Cyan
+                        } else {
+                            Color::DarkGray
+                        }),
+                    ),
+            )
             .highlight_style(
                 Style::default()
                     .fg(Color::Black)
@@ -1089,10 +1489,18 @@ fn ui(f: &mut Frame, app: &mut App) {
         Paragraph::new(rendered)
             .wrap(Wrap { trim: false })
             .scroll((offset.min(u16::MAX as usize) as u16, 0))
-            .block(Block::bordered().title(format!(
-                " Diff · {} · drag to select · right-click ",
-                filename
-            ))),
+            .block(
+                Block::bordered()
+                    .title(format!(
+                        " Diff · {} · drag to select · right-click ",
+                        filename
+                    ))
+                    .border_style(Style::default().fg(if app.focus_diff && !app.edit_message {
+                        Color::Cyan
+                    } else {
+                        Color::DarkGray
+                    })),
+            ),
         columns[1],
     );
     if app.diff.is_some() {
@@ -1112,13 +1520,23 @@ fn ui(f: &mut Frame, app: &mut App) {
             );
         }
     }
-    let prompt = if app.edit_message {
-        "Commit message (Enter to finish):"
+    let prompt = if app.edit_message && app.amend_message.is_some() {
+        "Amend subject (Tab to files, Esc to cancel):"
+    } else if app.edit_message {
+        "Commit message (Enter to commit):"
     } else {
         "Commit message (m to edit, c to commit staged):"
     };
+    let message_width = vertical[2].width.saturating_sub(2) as usize;
+    let cursor_width = if app.edit_message {
+        UnicodeWidthStr::width(&app.message[..app.message_cursor])
+    } else {
+        0
+    };
+    let message_scroll = cursor_width.saturating_sub(message_width.saturating_sub(1));
     f.render_widget(
         Paragraph::new(app.message.as_str())
+            .scroll((0, message_scroll.min(u16::MAX as usize) as u16))
             .block(Block::bordered().title(prompt))
             .style(Style::default().fg(if app.edit_message {
                 Color::Yellow
@@ -1127,8 +1545,32 @@ fn ui(f: &mut Frame, app: &mut App) {
             })),
         vertical[2],
     );
+    if app.edit_message
+        && app.confirm.is_none()
+        && app.menu.is_none()
+        && message_width > 0
+        && vertical[2].height > 2
+    {
+        f.set_cursor_position((
+            vertical[2].x + 1 + (cursor_width - message_scroll) as u16,
+            vertical[2].y + 1,
+        ));
+    }
+    let notice = if let Some((_, amend, started)) = &app.commit_work {
+        let spinner = ['|', '/', '-', '\\'][(started.elapsed().as_millis() / 120 % 4) as usize];
+        format!(
+            "{spinner} {}… Git hooks may take a moment",
+            if *amend {
+                "Amending commit"
+            } else {
+                "Committing"
+            }
+        )
+    } else {
+        app.notice.clone()
+    };
     f.render_widget(
-        Paragraph::new(app.notice.as_str()).style(Style::default().fg(Color::Gray)),
+        Paragraph::new(notice).style(Style::default().fg(Color::Gray)),
         Rect::new(vertical[3].x, vertical[3].y, vertical[3].width, 1),
     );
     for (label, _, x, y) in app.shortcut_positions(vertical[3].width) {
@@ -1147,6 +1589,7 @@ fn ui(f: &mut Frame, app: &mut App) {
             w,
             h,
         );
+        app.menu_rect = rect;
         f.render_widget(Clear, rect);
         f.render_widget(
             List::new(
@@ -1168,19 +1611,114 @@ fn ui(f: &mut Frame, app: &mut App) {
         );
     }
     if let Some((text, _)) = &app.confirm {
-        let w = full.width.saturating_sub(8).min(100);
+        let w = full.width.saturating_sub(2).min(100);
+        let inner = w.saturating_sub(2).max(1);
+        let lines = Paragraph::new(text.as_str())
+            .wrap(Wrap { trim: true })
+            .line_count(inner) as u16;
+        let h = (lines.saturating_add(4)).min(full.height);
         let rect = Rect::new(
             full.x + (full.width - w) / 2,
-            full.y + full.height / 2 - 2,
+            full.y + (full.height - h) / 2,
             w,
-            5,
+            h,
         );
+        app.confirm_rect = rect;
         f.render_widget(Clear, rect);
         f.render_widget(
-            Paragraph::new(format!("{}\n\n [ Yes ]    [ Cancel ]", text))
-                .block(Block::bordered().title(" Confirm destructive action "))
-                .style(Style::default().fg(Color::Yellow))
-                .wrap(Wrap { trim: true }),
+            Block::bordered()
+                .title(" Confirm · y / n / Esc ")
+                .style(Style::default().fg(Color::Yellow)),
+            rect,
+        );
+        let content = Rect::new(
+            rect.x.saturating_add(1),
+            rect.y.saturating_add(1),
+            rect.width.saturating_sub(2),
+            rect.height.saturating_sub(4),
+        );
+        f.render_widget(
+            Paragraph::new(text.as_str()).wrap(Wrap { trim: true }),
+            content,
+        );
+        let (yes, cancel) = confirmation_buttons(rect);
+        f.render_widget(
+            Paragraph::new("[y Yes]").style(Style::default().fg(Color::Black).bg(Color::Yellow)),
+            yes,
+        );
+        f.render_widget(
+            Paragraph::new("[n Cancel] ")
+                .style(Style::default().fg(Color::Black).bg(Color::Yellow)),
+            cancel,
+        );
+    }
+    if let Some(error) = &app.error {
+        let w = full.width.saturating_sub(2).min(100);
+        let h = full.height.saturating_sub(2).min(16);
+        let rect = Rect::new(
+            full.x + (full.width - w) / 2,
+            full.y + (full.height - h) / 2,
+            w,
+            h,
+        );
+        let paragraph = Paragraph::new(error.as_str()).wrap(Wrap { trim: false });
+        let count = paragraph.line_count(w.saturating_sub(2).max(1));
+        app.error_scroll = app
+            .error_scroll
+            .min(count.saturating_sub(h.saturating_sub(2) as usize) as u16);
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            paragraph.scroll((app.error_scroll, 0)).block(
+                Block::bordered()
+                    .title(" Error · ↑↓ scroll · Esc close ")
+                    .style(Style::default().fg(Color::Yellow)),
+            ),
+            rect,
+        );
+    }
+    if app.help_open {
+        let w = full.width.saturating_sub(2).min(70);
+        let h = full.height.saturating_sub(2).min(21);
+        let rect = Rect::new(
+            full.x + (full.width - w) / 2,
+            full.y + (full.height - h) / 2,
+            w,
+            h,
+        );
+        let lines = [
+            "GLOBAL",
+            "?       Open / close shortcuts",
+            "Tab     Switch files / diff",
+            "m       Edit commit subject",
+            "c       Commit staged changes",
+            "A       Amend last commit",
+            "r       Refresh     q   Quit",
+            "",
+            "FILES",
+            "↑ / ↓   Move selection (also j / k)",
+            "s       Stage / unstage file",
+            "x       Revert file     d   Delete file",
+            "y       Copy path",
+            "",
+            "DIFF",
+            "↑ / ↓   Move cursor (also j / k)",
+            "Space   Select / clear line",
+            "Shift+↑ / ↓  Extend selection",
+            "s       Stage / unstage selection or hunk",
+            "x       Revert selection or hunk",
+            "y / Ctrl+C   Copy selected lines",
+            "PgUp / PgDn  Scroll diff",
+            "",
+            "Mouse: click a file, drag to select, right-click for actions.",
+            "↑ / ↓ or mouse wheel scroll this help · Esc closes",
+        ];
+        let max_scroll = lines.len().saturating_sub(h.saturating_sub(2) as usize) as u16;
+        app.help_scroll = app.help_scroll.min(max_scroll);
+        f.render_widget(Clear, rect);
+        f.render_widget(
+            Paragraph::new(lines.join("\n"))
+                .scroll((app.help_scroll, 0))
+                .block(Block::bordered().title(" Keyboard shortcuts · Esc close ")),
             rect,
         );
     }
@@ -1198,12 +1736,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     let result = (|| -> io::Result<()> {
         loop {
+            app.poll_commit();
             app.poll_changes();
             terminal.draw(|f| ui(f, &mut app))?;
             if app.quit {
                 break;
             }
-            if event::poll(Duration::from_millis(250))? {
+            if event::poll(Duration::from_millis(120))? {
                 match event::read()? {
                     Event::Key(k) if k.kind == event::KeyEventKind::Press => app.key(k),
                     Event::Mouse(m) => app.mouse(m),
@@ -1233,6 +1772,344 @@ mod ui_tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+    fn wait_for_commit(app: &mut App) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.commit_work.is_some() && Instant::now() < deadline {
+            app.poll_commit();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.commit_work.is_none(), "commit did not finish");
+    }
+    #[test]
+    fn confirmation_buttons_remain_separate_from_wrapped_text() {
+        let rect = Rect::new(4, 3, 30, 8);
+        let (yes, cancel) = confirmation_buttons(rect);
+        assert_eq!(yes.y, rect.bottom() - 2);
+        assert_eq!(cancel.y, yes.y);
+        assert!(yes.right() <= cancel.x);
+    }
+    #[test]
+    fn hovering_menu_item_highlights_that_row() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-menu-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.menu = Some((
+            10,
+            5,
+            vec![
+                ("First".into(), Action::StageFile),
+                ("Second".into(), Action::UnstageFile),
+            ],
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 12,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        });
+        terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert_eq!(app.menu_cursor, 1);
+        assert_eq!(terminal.backend().buffer()[(11, 7)].bg, Color::Cyan);
+        assert_ne!(terminal.backend().buffer()[(11, 6)].bg, Color::Cyan);
+    }
+    #[test]
+    fn enter_in_message_box_commits_staged_changes() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-enter-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(path.join("a"), "content\n").unwrap();
+        git(&["add", "a"]);
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        for c in "subject".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        wait_for_commit(&mut app);
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "subject\n");
+        assert!(!app.edit_message);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn slow_failing_hook_shows_progress_and_preserves_message() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-hook-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success())
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(path.join("a"), "content\n").unwrap();
+        git(&["add", "a"]);
+        let hook = path.join(".git/hooks/pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\nsleep 0.3\necho hook-failed >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.message = "subject".into();
+        app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.commit_work.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.quit);
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Committing"));
+        wait_for_commit(&mut app);
+        assert!(app.notice.contains("hook-failed"));
+        assert_eq!(app.message, "subject");
+    }
+    #[test]
+    fn amend_preserves_or_replaces_message_and_includes_staged_changes() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-amend-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(path.join("a"), "before\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "subject", "-m", "body"]);
+        fs::write(path.join("a"), "after\n").unwrap();
+        git(&["add", "a"]);
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.run_action(Action::Amend);
+        assert!(!app.edit_message);
+        assert!(!app.focus_diff);
+        assert_eq!(app.message, "subject");
+        app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.edit_message);
+        app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('é'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert_eq!(app.message, "subject");
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: app.files_rect.x + 2,
+            row: app.files_rect.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(!app.edit_message);
+        assert!(app.amend_message.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert!(!app.edit_message);
+        assert!(app
+            .files
+            .iter()
+            .any(|f| f.area == Area::Staged && f.path == "a"));
+        app.run_action(Action::Amend);
+        assert!(app.confirm.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.confirm.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT));
+        wait_for_commit(&mut app);
+        assert_eq!(git(&["show", "HEAD:a"]), "after\n");
+        assert_eq!(git(&["log", "-1", "--format=%B"]), "subject\n\nbody\n\n");
+        app.run_action(Action::Amend);
+        app.message = "replacement".into();
+        app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.confirm.is_some());
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        wait_for_commit(&mut app);
+        assert_eq!(
+            git(&["log", "-1", "--format=%B"]),
+            "replacement\n\nbody\n\n"
+        );
+        assert_eq!(git(&["log", "-1", "--format=%s"]), "replacement\n");
+    }
+    #[test]
+    fn amend_unstages_previous_commit_lines_into_worktree() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-amend-edit-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(path.join("a"), "old\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(path.join("a"), "new\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "change"]);
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.run_action(Action::Amend);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.files[0].area, Area::Staged);
+        app.diff_cursor = app
+            .diff
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| row.text.starts_with("@@ "))
+            .unwrap();
+        app.run_action(Action::Unstage);
+        assert_eq!(app.notice, "Done");
+        assert_eq!(git(&["show", ":a"]), "old\n");
+        assert_eq!(fs::read_to_string(path.join("a")).unwrap(), "new\n");
+        app.run_action(Action::Amend);
+        app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        wait_for_commit(&mut app);
+        assert_eq!(git(&["show", "HEAD:a"]), "old\n");
+        assert_eq!(fs::read_to_string(path.join("a")).unwrap(), "new\n");
+    }
+    #[test]
+    fn stage_current_hunk_without_selection() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-hunk-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        let original = (0..30).map(|i| format!("line {i}\n")).collect::<String>();
+        fs::write(path.join("a"), &original).unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        let changed = original
+            .replace("line 1\n", "first change\n")
+            .replace("line 25\n", "second change\n");
+        fs::write(path.join("a"), changed).unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.diff_cursor = app
+            .diff
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| row.text.starts_with("@@ "))
+            .unwrap();
+        app.run_action(Action::Stage);
+        let staged = git(&["show", ":a"]);
+        assert!(staged.contains("first change"));
+        assert!(staged.contains("line 25"));
+    }
     #[test]
     fn wrapped_diff_continuation_selects_original_line() {
         let path = std::env::temp_dir().join(format!(
@@ -1278,6 +2155,66 @@ mod ui_tests {
         assert!(content.contains("ENDMARKER"));
     }
     #[test]
+    fn staging_lines_keeps_diff_scroll_for_same_file() {
+        let path = std::env::temp_dir().join(format!(
+            "git-soda-scroll-stage-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        let original: String = (0..100).map(|i| format!("line {i}\n")).collect();
+        fs::write(path.join("a"), &original).unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        let changed = original
+            .replace("line 10\n", "changed 10\n")
+            .replace("line 50\n", "changed 50\n")
+            .replace("line 90\n", "changed 90\n");
+        fs::write(path.join("a"), changed).unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 15)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        let rows = &app.diff.as_ref().unwrap().rows;
+        let start = rows.iter().position(|row| row.text == "-line 50").unwrap();
+        let end = rows
+            .iter()
+            .position(|row| row.text == "+changed 50")
+            .unwrap();
+        app.anchor = Some(start);
+        app.end = Some(end);
+        app.diff_cursor = end;
+        app.scroll = 10;
+        app.run_action(Action::Stage);
+        assert_eq!(app.entry().unwrap().area, Area::Modified);
+        assert_eq!(app.scroll, 10);
+        assert!(app.anchor.is_none());
+        assert!(app
+            .diff
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.text == "+changed 90"));
+    }
+    #[test]
     fn mouse_drag_selects_lines_and_stages_only_selection() {
         let path = std::env::temp_dir().join(format!(
             "git-soda-ui-{}-{}",
@@ -1319,7 +2256,7 @@ mod ui_tests {
         assert!(app
             .shortcuts()
             .iter()
-            .any(|(label, _)| *label == "s Stage lines"));
+            .any(|(label, _)| *label == "s Stage hunk"));
         let diff = app.diff.as_ref().unwrap();
         let added = diff.rows.iter().position(|row| row.text == "+new").unwrap();
         let removed = diff.rows.iter().position(|row| row.text == "-old").unwrap();

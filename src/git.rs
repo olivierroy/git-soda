@@ -44,6 +44,7 @@ pub enum Operation {
 
 pub struct Repo {
     pub root: PathBuf,
+    pub amend_base: Option<String>,
 }
 impl Repo {
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -57,6 +58,7 @@ impl Repo {
         }
         Ok(Self {
             root: PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()),
+            amend_base: None,
         })
     }
     pub fn git(&self, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>, String> {
@@ -150,6 +152,36 @@ impl Repo {
                 });
             }
         }
+        if let Some(base) = &self.amend_base {
+            entries.retain(|entry| entry.area != Area::Staged);
+            let output = self.git(
+                &[
+                    "diff",
+                    "--cached",
+                    "--name-status",
+                    "--no-renames",
+                    "-z",
+                    base,
+                    "--",
+                ],
+                None,
+            )?;
+            let mut tokens = output.split(|b| *b == 0).filter(|s| !s.is_empty());
+            while let (Some(status), Some(path)) = (tokens.next(), tokens.next()) {
+                let path = String::from_utf8(path.to_vec())
+                    .map_err(|_| "A file path is not valid UTF-8")?;
+                if !entries
+                    .iter()
+                    .any(|entry| entry.area == Area::Conflict && entry.path == path)
+                {
+                    entries.push(FileEntry {
+                        path,
+                        area: Area::Staged,
+                        code: status[0] as char,
+                    });
+                }
+            }
+        }
         entries.sort_by(|a, b| {
             area_order(a.area)
                 .cmp(&area_order(b.area))
@@ -190,6 +222,9 @@ impl Repo {
         ];
         if entry.area == Area::Staged {
             args.push("--cached");
+            if let Some(base) = &self.amend_base {
+                args.push(base);
+            }
         }
         args.extend(["--", &entry.path]);
         let output = self.git(&args, None)?;
