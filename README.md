@@ -2,6 +2,8 @@
 
 A mouse-first Git review tool for a terminal pane. It shows staged, modified, untracked and conflicted files separately, with a syntax-colored diff beside the list.
 
+![Git Soda showing a file list and a syntax-colored diff](docs/screenshot.png)
+
 ## Install and run
 
 Requires a recent stable Rust toolchain, Cargo and Git. From this checkout:
@@ -27,6 +29,8 @@ Clipboard copying uses the terminal's OSC 52 support.
 
 ## Current limitations
 
-This is an initial implementation, not complete Git Cola parity. Partial-line actions support modified tracked text files, not untracked, binary, renamed, added or deleted files, or files without a final newline. Whole-file actions are available where appropriate. Diff lines are selected as rows, not individual characters. The commit editor currently accepts a single-line subject. The repository is checked for changes every two seconds; the view refreshes when the file list or selected diff changes. A partial operation refuses to apply if the diff has changed since selection. A selection across multiple hunks is applied as one Git patch, so Git either accepts or rejects it as a whole. A failed operation displays Git's error.
+Git Soda does not yet have complete Git Cola parity. Partial-line actions support modified tracked text files, not untracked, binary, renamed, added or deleted files. A hunk containing a missing-final-newline marker cannot be partially applied. Whole-file actions are available where appropriate. Diff lines are selected as rows, not individual characters. The commit editor accepts a single-line subject; amending preserves any existing commit body.
+
+The repository is normally checked for changes every two seconds; the view refreshes when the file list or selected diff changes. Checks pause during commits and certain interactions. A partial operation refuses to apply if the diff has changed since selection. A selection across multiple hunks is applied as one Git patch, so Git either accepts or rejects it as a whole. A failed operation displays Git's error.
 
 Run `cargo test` to exercise patch staging, unstaging, reverting, stale-diff protection, file categories and mouse selection against temporary repositories.

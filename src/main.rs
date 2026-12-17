@@ -62,6 +62,12 @@ struct ScrollGeometry {
     max_scroll: usize,
 }
 
+struct CommitWork {
+    receiver: Receiver<Result<Vec<u8>, String>>,
+    amend: bool,
+    started: Instant,
+}
+
 struct App {
     repo: Repo,
     files: Vec<FileEntry>,
@@ -97,7 +103,7 @@ struct App {
     syntax: SyntaxSet,
     themes: ThemeSet,
     last_refresh: Instant,
-    commit_work: Option<(Receiver<Result<Vec<u8>, String>>, bool, Instant)>,
+    commit_work: Option<CommitWork>,
 }
 impl App {
     fn new(repo: Repo) -> Result<Self, String> {
@@ -629,14 +635,18 @@ impl App {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let _ = sender.send(repo.git(&args, input.as_deref()));
         });
-        self.commit_work = Some((receiver, amend, Instant::now()));
+        self.commit_work = Some(CommitWork {
+            receiver,
+            amend,
+            started: Instant::now(),
+        });
     }
     fn poll_commit(&mut self) {
-        let Some((receiver, amend, _)) = &self.commit_work else {
+        let Some(work) = &self.commit_work else {
             return;
         };
-        let amend = *amend;
-        let result = match receiver.try_recv() {
+        let amend = work.amend;
+        let result = match work.receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Commit worker stopped unexpectedly".into()),
@@ -1556,11 +1566,12 @@ fn ui(f: &mut Frame, app: &mut App) {
             vertical[2].y + 1,
         ));
     }
-    let notice = if let Some((_, amend, started)) = &app.commit_work {
-        let spinner = ['|', '/', '-', '\\'][(started.elapsed().as_millis() / 120 % 4) as usize];
+    let notice = if let Some(work) = &app.commit_work {
+        let spinner =
+            ['|', '/', '-', '\\'][(work.started.elapsed().as_millis() / 120 % 4) as usize];
         format!(
             "{spinner} {}… Git hooks may take a moment",
-            if *amend {
+            if work.amend {
                 "Amending commit"
             } else {
                 "Committing"
