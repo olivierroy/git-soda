@@ -1,4 +1,6 @@
 mod git;
+mod patch;
+mod ui;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use crossterm::{
     event::{
@@ -17,13 +19,16 @@ use ratatui::{
     },
 };
 use std::{
+    cell::RefCell,
     io::{self, Write},
     path::PathBuf,
+    rc::Rc,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
     time::{Duration, Instant},
 };
 use syntect::{easy::HighlightLines, highlighting::ThemeSet, parsing::SyntaxSet};
+use ui::ui;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy)]
@@ -39,7 +44,30 @@ enum Action {
     CopyLines,
     Amend,
 }
+impl Action {
+    fn shortcut(self) -> char {
+        match self {
+            Self::Stage | Self::Unstage | Self::StageFile | Self::UnstageFile => 's',
+            Self::Revert | Self::RevertFile => 'x',
+            Self::Delete => 'd',
+            Self::CopyPath | Self::CopyLines => 'y',
+            Self::Amend => 'A',
+        }
+    }
+    fn key(self) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(self.shortcut()), KeyModifiers::NONE)
+    }
+}
 type Menu = (u16, u16, Vec<(String, Action)>);
+#[derive(Clone, Default)]
+enum Overlay {
+    #[default]
+    None,
+    Menu(Menu),
+    Confirm(String, Action),
+    Error(String),
+    Help,
+}
 
 #[derive(Clone, Copy)]
 enum Pane {
@@ -68,36 +96,182 @@ struct CommitWork {
     started: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum RefreshPolicy {
+    Reset,
+    Preserve,
+}
+
+#[derive(Default)]
+struct CommitEditor {
+    message: String,
+    message_cursor: usize,
+    edit_message: bool,
+    edit_body: bool,
+    body: String,
+    body_cursor: usize,
+    amend_message: Option<AmendDraft>,
+}
+
+impl CommitEditor {
+    fn handle_body_key(&mut self, k: KeyEvent) -> bool {
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('b') {
+            self.edit_body = !self.edit_body;
+            self.body_cursor = self.body.len();
+            return true;
+        }
+        if self.edit_body {
+            match k.code {
+                KeyCode::Esc => {
+                    self.edit_body = false;
+                }
+                KeyCode::Enter => {
+                    self.body.insert(self.body_cursor, '\n');
+                    self.body_cursor += 1;
+                }
+                KeyCode::Left => {
+                    self.body_cursor = self.body[..self.body_cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(i, _)| i)
+                }
+                KeyCode::Right => {
+                    if let Some(c) = self.body[self.body_cursor..].chars().next() {
+                        self.body_cursor += c.len_utf8();
+                    }
+                }
+                KeyCode::Up | KeyCode::Down => {
+                    let before = &self.body[..self.body_cursor];
+                    let start = before.rfind('\n').map_or(0, |i| i + 1);
+                    let column = self.body[start..self.body_cursor].chars().count();
+                    let target = if k.code == KeyCode::Up {
+                        start
+                            .checked_sub(1)
+                            .map(|end| (self.body[..end].rfind('\n').map_or(0, |i| i + 1), end))
+                    } else {
+                        self.body[self.body_cursor..].find('\n').map(|i| {
+                            let start = self.body_cursor + i + 1;
+                            let end = start
+                                + self.body[start..]
+                                    .find('\n')
+                                    .unwrap_or(self.body.len() - start);
+                            (start, end)
+                        })
+                    };
+                    if let Some((start, end)) = target {
+                        self.body_cursor = start
+                            + self.body[start..end]
+                                .char_indices()
+                                .nth(column)
+                                .map_or(end - start, |(i, _)| i);
+                    }
+                }
+                KeyCode::Home => {
+                    self.body_cursor -= self.body[..self.body_cursor]
+                        .rsplit_once('\n')
+                        .map_or(self.body_cursor, |(_, tail)| tail.len())
+                }
+                KeyCode::End => {
+                    self.body_cursor += self.body[self.body_cursor..]
+                        .find('\n')
+                        .unwrap_or(self.body.len() - self.body_cursor)
+                }
+                KeyCode::Backspace if self.body_cursor > 0 => {
+                    let previous = self.body[..self.body_cursor]
+                        .char_indices()
+                        .last()
+                        .map_or(0, |(i, _)| i);
+                    self.body.drain(previous..self.body_cursor);
+                    self.body_cursor = previous;
+                }
+                KeyCode::Delete if self.body_cursor < self.body.len() => {
+                    self.body.remove(self.body_cursor);
+                }
+                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.body.insert(self.body_cursor, c);
+                    self.body_cursor += c.len_utf8();
+                }
+                _ => {}
+            }
+            return true;
+        }
+        false
+    }
+    fn handle_subject_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Home => self.message_cursor = 0,
+            KeyCode::End => self.message_cursor = self.message.len(),
+            KeyCode::Left => {
+                self.message_cursor = self.message[..self.message_cursor]
+                    .char_indices()
+                    .last()
+                    .map_or(0, |(i, _)| i);
+            }
+            KeyCode::Right => {
+                if let Some(c) = self.message[self.message_cursor..].chars().next() {
+                    self.message_cursor += c.len_utf8();
+                }
+            }
+            KeyCode::Backspace if self.message_cursor > 0 => {
+                let previous = self.message[..self.message_cursor]
+                    .char_indices()
+                    .last()
+                    .map_or(0, |(i, _)| i);
+                self.message.drain(previous..self.message_cursor);
+                self.message_cursor = previous;
+            }
+            KeyCode::Delete if self.message_cursor < self.message.len() => {
+                self.message.remove(self.message_cursor);
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.message.insert(self.message_cursor, c);
+                self.message_cursor += c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+}
+
+struct AmendDraft {
+    original_subject: String,
+    original_body: String,
+    draft_subject: String,
+    draft_body: String,
+}
+
+#[derive(Default)]
+struct DiffView {
+    diff: Option<Diff>,
+    diff_error: Option<String>,
+    anchor: Option<usize>,
+    end: Option<usize>,
+    dragging: bool,
+    focus_diff: bool,
+    diff_cursor: usize,
+    scroll: usize,
+    row_heights: RefCell<Option<(u16, Rc<[usize]>)>>,
+}
+
 struct App {
     repo: Repo,
     files: Vec<FileEntry>,
     file: usize,
-    diff: Option<Diff>,
-    anchor: Option<usize>,
-    end: Option<usize>,
-    dragging: bool,
+    filter: String,
+    filter_edit: bool,
+    diff_view: DiffView,
     scroll_drag: Option<ScrollDrag>,
-    focus_diff: bool,
-    diff_cursor: usize,
     menu_cursor: usize,
-    scroll: usize,
     file_scroll: usize,
     files_rect: Rect,
     diff_rect: Rect,
     footer_rect: Rect,
     commit_rect: Rect,
     confirm_rect: Rect,
-    menu: Option<Menu>,
+    overlay: Overlay,
     menu_rect: Rect,
-    confirm: Option<(String, Action)>,
-    message: String,
-    message_cursor: usize,
-    edit_message: bool,
-    amend_message: Option<(String, String, String)>,
+    editor: CommitEditor,
     notice: String,
-    error: Option<String>,
     error_scroll: u16,
-    help_open: bool,
     help_scroll: u16,
     quit: bool,
     syntax: SyntaxSet,
@@ -111,32 +285,22 @@ impl App {
             repo,
             files: vec![],
             file: 0,
-            diff: None,
-            anchor: None,
-            end: None,
-            dragging: false,
+            filter: String::new(),
+            filter_edit: false,
+            diff_view: DiffView::default(),
             scroll_drag: None,
-            focus_diff: false,
-            diff_cursor: 0,
             menu_cursor: 0,
-            scroll: 0,
             file_scroll: 0,
             files_rect: Rect::default(),
             diff_rect: Rect::default(),
             footer_rect: Rect::default(),
             commit_rect: Rect::default(),
             confirm_rect: Rect::default(),
-            menu: None,
+            overlay: Overlay::None,
             menu_rect: Rect::default(),
-            confirm: None,
-            message: String::new(),
-            message_cursor: 0,
-            edit_message: false,
-            amend_message: None,
+            editor: CommitEditor::default(),
             notice: "Select a file, then drag over changed lines. Right-click for actions.".into(),
-            error: None,
             error_scroll: 0,
-            help_open: false,
             help_scroll: 0,
             quit: false,
             syntax: SyntaxSet::load_defaults_newlines(),
@@ -149,16 +313,45 @@ impl App {
     }
     fn show_error(&mut self, message: String) {
         self.notice = format!("Error: {message}");
-        self.error = Some(message);
+        self.overlay = Overlay::Error(message);
         self.error_scroll = 0;
     }
     fn entry(&self) -> Option<&FileEntry> {
-        self.files.get(self.file)
+        self.files.get(self.file).filter(|f| self.matches_filter(f))
+    }
+    fn matches_filter(&self, file: &FileEntry) -> bool {
+        self.filter.is_empty()
+            || file
+                .path
+                .to_lowercase()
+                .contains(&self.filter.to_lowercase())
+    }
+    fn update_filter(&mut self) {
+        let old = self.file;
+        let previous_diff = self.diff_view.diff.is_some() || self.diff_view.diff_error.is_some();
+        if self.entry().is_none() {
+            if let Some(i) = self.files.iter().position(|f| self.matches_filter(f)) {
+                self.file = i;
+            }
+        }
+        if self.file != old
+            || (self.entry().is_none() && previous_diff)
+            || (self.entry().is_some() && !previous_diff)
+        {
+            self.load_diff();
+        }
+        self.file_scroll = 0;
+        self.reveal_file();
     }
     fn file_rows(&self) -> Vec<Option<usize>> {
         let mut out = Vec::new();
         let mut last = None;
-        for (i, f) in self.files.iter().enumerate() {
+        for (i, f) in self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| self.matches_filter(file))
+        {
             if last != Some(f.area) {
                 out.push(None);
                 last = Some(f.area)
@@ -177,68 +370,95 @@ impl App {
         let width = 30u16.min(w);
         let height = (items.len() as u16 + 2).min(h);
         self.menu_cursor = 0;
-        self.menu = Some((
+        self.overlay = Overlay::Menu((
             x.min(w.saturating_sub(width)),
             y.min(h.saturating_sub(height)),
             items,
         ));
     }
     fn refresh(&mut self) -> Result<(), String> {
+        self.refresh_with(RefreshPolicy::Reset)
+    }
+    fn refresh_with(&mut self, policy: RefreshPolicy) -> Result<(), String> {
         let previous = self.entry().map(|f| (f.path.clone(), f.area));
-        self.files = self.repo.status()?;
-        self.file = previous
-            .and_then(|(p, a)| self.files.iter().position(|f| f.path == p && f.area == a))
-            .unwrap_or(self.file.min(self.files.len().saturating_sub(1)));
-        self.load_diff();
+        let files = self.repo.status()?;
+        let diff_changed = if matches!(policy, RefreshPolicy::Preserve) {
+            let current = self.entry().and_then(|f| self.repo.diff(f).ok());
+            match (&self.diff_view.diff, current) {
+                (Some(old), Some(new)) => old.raw != new.raw || old.rows != new.rows,
+                (None, None) => false,
+                _ => true,
+            }
+        } else {
+            true
+        };
         self.last_refresh = Instant::now();
+        if matches!(policy, RefreshPolicy::Preserve) && files == self.files && !diff_changed {
+            return Ok(());
+        }
+        let had_selection = self.diff_view.anchor.is_some();
+        self.files = files;
+        let retained = previous.and_then(|(path, area)| {
+            self.files
+                .iter()
+                .position(|f| f.path == path && f.area == area)
+        });
+        self.file = retained.unwrap_or(self.file.min(self.files.len().saturating_sub(1)));
+        if self.entry().is_none() {
+            if let Some(i) = self.files.iter().position(|f| self.matches_filter(f)) {
+                self.file = i;
+            }
+        }
+        if matches!(policy, RefreshPolicy::Reset) {
+            self.load_diff();
+        } else if retained.is_none() {
+            self.load_diff();
+            self.notice = "Selected file changed; view refreshed".into();
+        } else if diff_changed {
+            self.load_diff();
+            self.notice = if had_selection {
+                "Selected diff changed; selection cleared"
+            } else {
+                "Selected diff changed; view refreshed"
+            }
+            .into();
+        } else {
+            self.notice = "Repository changed; review preserved".into();
+        }
+        if matches!(policy, RefreshPolicy::Preserve) {
+            self.reveal_file();
+        }
         Ok(())
     }
     fn poll_changes(&mut self) {
-        if self.commit_work.is_some() {
-            return;
-        }
-        if self.last_refresh.elapsed() < Duration::from_secs(2) {
+        if self.commit_work.is_some() || self.last_refresh.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_refresh = Instant::now();
-        if self.confirm.is_some()
-            || self.dragging
+        if matches!(self.overlay, Overlay::Confirm(..))
+            || self.diff_view.dragging
             || self.scroll_drag.is_some()
-            || self.menu.is_some()
+            || matches!(self.overlay, Overlay::Menu(..))
         {
             return;
         }
-        let files = match self.repo.status() {
-            Ok(files) => files,
-            Err(e) => {
-                self.notice = format!("Refresh failed: {e}");
-                return;
-            }
-        };
-        let current_diff = self.entry().and_then(|f| self.repo.diff(f).ok());
-        let diff_changed = match (&self.diff, &current_diff) {
-            (Some(old), Some(new)) => old.raw != new.raw || old.rows != new.rows,
-            (None, None) => false,
-            _ => true,
-        };
-        if files != self.files || diff_changed {
-            if let Err(e) = self.refresh() {
-                self.notice = format!("Refresh failed: {e}");
-            } else {
-                self.notice = "Repository changed; view refreshed".into();
-            }
+        if let Err(e) = self.refresh_with(RefreshPolicy::Preserve) {
+            self.notice = format!("Refresh failed: {e}");
         }
     }
     fn load_diff(&mut self) {
-        self.anchor = None;
-        self.end = None;
-        self.scroll = 0;
-        self.diff_cursor = 0;
-        self.diff = match self.entry() {
+        self.diff_view.row_heights.get_mut().take();
+        self.diff_view.anchor = None;
+        self.diff_view.end = None;
+        self.diff_view.scroll = 0;
+        self.diff_view.diff_cursor = 0;
+        self.diff_view.diff_error = None;
+        self.diff_view.diff = match self.entry() {
             Some(f) => match self.repo.diff(f) {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    self.notice = e;
+                    self.notice = e.clone();
+                    self.diff_view.diff_error = Some(e);
                     None
                 }
             },
@@ -246,7 +466,7 @@ impl App {
         };
     }
     fn selected(&self) -> Vec<usize> {
-        match (self.anchor, self.end) {
+        match (self.diff_view.anchor, self.diff_view.end) {
             (Some(a), Some(b)) => (a.min(b)..=a.max(b)).collect(),
             _ => vec![],
         }
@@ -256,7 +476,7 @@ impl App {
         if !selected.is_empty() {
             return selected;
         }
-        let Some(diff) = &self.diff else {
+        let Some(diff) = &self.diff_view.diff else {
             return vec![];
         };
         let mut hunk = None;
@@ -264,7 +484,7 @@ impl App {
             if row.text.starts_with("@@ ") {
                 hunk = Some(hunk.map_or(0, |h| h + 1));
             }
-            if index == self.diff_cursor {
+            if index == self.diff_view.diff_cursor {
                 break;
             }
         }
@@ -279,7 +499,7 @@ impl App {
         }
     }
     fn selected_diff_text(&self) -> Result<String, String> {
-        let diff = self.diff.as_ref().ok_or("No diff selected")?;
+        let diff = self.diff_view.diff.as_ref().ok_or("No diff selected")?;
         let selected = self.selected();
         if selected.is_empty() {
             return Err("Select diff lines first".into());
@@ -291,42 +511,97 @@ impl App {
             .collect::<Vec<_>>()
             .join("\n"))
     }
-    fn shortcuts(&self) -> Vec<(&'static str, KeyCode)> {
-        if self.confirm.is_some() {
+    fn shortcuts(&self) -> Vec<(&'static str, KeyEvent)> {
+        if matches!(self.overlay, Overlay::Confirm(..)) {
             return vec![
-                ("y Yes", KeyCode::Char('y')),
-                ("n Cancel", KeyCode::Char('n')),
+                (
+                    "y Yes",
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                ),
+                (
+                    "n Cancel",
+                    KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+                ),
             ];
         }
-        if self.menu.is_some() {
+        if matches!(self.overlay, Overlay::Menu(..)) {
             return vec![
-                ("↑↓ Navigate", KeyCode::Down),
-                ("Enter Select", KeyCode::Enter),
-                ("Esc Close", KeyCode::Esc),
+                (
+                    "↑↓ Navigate",
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                ),
+                (
+                    "Enter Select",
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                ("Esc Close", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             ];
         }
-        if self.edit_message {
+        if self.filter_edit {
             return vec![
-                ("Enter Commit", KeyCode::Enter),
-                ("Esc Close", KeyCode::Esc),
-                ("Backspace Delete", KeyCode::Backspace),
+                (
+                    "Enter Done",
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                ("Esc Done", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                (
+                    "Backspace Delete",
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                ),
+            ];
+        }
+        if self.editor.edit_message {
+            return vec![
+                (
+                    if self.editor.edit_body {
+                        "Enter New line"
+                    } else {
+                        "Enter Commit"
+                    },
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                (
+                    "Ctrl+B Switch field",
+                    KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                ),
+                ("Esc Close", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                (
+                    "Backspace Delete",
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                ),
             ];
         }
         let mut keys = vec![
-            ("? All shortcuts", KeyCode::Char('?')),
-            ("Tab Switch pane", KeyCode::Tab),
-            ("↑↓ Move", KeyCode::Down),
+            (
+                "/ Filter files",
+                KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            ),
+            (
+                "? All shortcuts",
+                KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE),
+            ),
+            (
+                "Tab Switch pane",
+                KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            ),
+            ("↑↓ Move", KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
         ];
         if let Some(file) = self.entry() {
-            if self.focus_diff {
-                keys.push(("y Copy lines", KeyCode::Char('y')));
+            if self.diff_view.focus_diff {
+                keys.push(("y Copy lines", Action::CopyPath.key()));
             }
-            if self.focus_diff
-                && file.code == 'M'
-                && matches!(file.area, Area::Modified | Area::Staged)
+            if self.diff_view.focus_diff
+                && ((file.code == 'M' && matches!(file.area, Area::Modified | Area::Staged))
+                    || file.area == Area::Untracked)
             {
-                keys.push(("Space Select", KeyCode::Char(' ')));
-                keys.push(("Shift+↑↓ Extend", KeyCode::Down));
+                keys.push((
+                    "Space Select",
+                    KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+                ));
+                keys.push((
+                    "Shift+↑↓ Extend",
+                    KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+                ));
                 if file.area == Area::Staged {
                     keys.push((
                         if self.selected().is_empty() {
@@ -334,7 +609,7 @@ impl App {
                         } else {
                             "s Unstage lines"
                         },
-                        KeyCode::Char('s'),
+                        Action::Stage.key(),
                     ));
                 } else {
                     keys.push((
@@ -343,36 +618,50 @@ impl App {
                         } else {
                             "s Stage lines"
                         },
-                        KeyCode::Char('s'),
+                        Action::Stage.key(),
                     ));
-                    keys.push((
-                        if self.selected().is_empty() {
-                            "x Revert hunk"
-                        } else {
-                            "x Revert lines"
-                        },
-                        KeyCode::Char('x'),
-                    ));
+                    if file.area == Area::Modified {
+                        keys.push((
+                            if self.selected().is_empty() {
+                                "x Revert hunk"
+                            } else {
+                                "x Revert lines"
+                            },
+                            Action::Revert.key(),
+                        ));
+                    }
                 }
-            } else if !self.focus_diff {
+            } else if !self.diff_view.focus_diff {
                 if file.area == Area::Staged {
-                    keys.push(("s Unstage file", KeyCode::Char('s')));
+                    keys.push(("s Unstage file", Action::Stage.key()));
                 } else {
-                    keys.push(("s Stage file", KeyCode::Char('s')));
+                    keys.push(("s Stage file", Action::Stage.key()));
                 }
                 if file.area == Area::Modified {
-                    keys.push(("x Revert file", KeyCode::Char('x')));
+                    keys.push(("x Revert file", Action::Revert.key()));
                 }
-                keys.push(("y Copy path", KeyCode::Char('y')));
-                keys.push(("d Delete", KeyCode::Char('d')));
+                keys.push(("y Copy path", Action::CopyPath.key()));
+                keys.push(("d Delete", Action::Delete.key()));
             }
         }
         keys.extend([
-            ("m Message", KeyCode::Char('m')),
-            ("c Commit", KeyCode::Char('c')),
-            ("A Amend", KeyCode::Char('A')),
-            ("r Refresh", KeyCode::Char('r')),
-            ("q Quit", KeyCode::Char('q')),
+            (
+                "m Message",
+                KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            ),
+            (
+                "c Commit",
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            ),
+            ("A Amend", Action::Amend.key()),
+            (
+                "r Refresh",
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+            ),
+            (
+                "q Quit",
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            ),
         ]);
         keys
     }
@@ -391,9 +680,16 @@ impl App {
             }
         }
     }
-    fn diff_row_heights(&self) -> Vec<usize> {
+    fn diff_row_heights(&self) -> Rc<[usize]> {
         let width = self.diff_rect.width.saturating_sub(2).max(1);
-        self.diff
+        if let Some((cached_width, heights)) = &*self.diff_view.row_heights.borrow() {
+            if *cached_width == width {
+                return Rc::clone(heights);
+            }
+        }
+        let heights: Rc<[usize]> = self
+            .diff_view
+            .diff
             .as_ref()
             .map(|diff| {
                 diff.rows
@@ -404,9 +700,12 @@ impl App {
                             .line_count(width)
                             .max(1)
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             })
             .unwrap_or_default()
+            .into();
+        *self.diff_view.row_heights.borrow_mut() = Some((width, Rc::clone(&heights)));
+        heights
     }
     fn diff_row_at(&self, visual_row: usize) -> Option<usize> {
         let mut start = 0;
@@ -419,10 +718,10 @@ impl App {
         let count: usize = self.diff_row_heights().iter().sum();
         let visible = self.diff_rect.height.saturating_sub(2) as usize;
         let max = count.saturating_sub(visible);
-        self.scroll = if down {
-            self.scroll.saturating_add(amount).min(max)
+        self.diff_view.scroll = if down {
+            self.diff_view.scroll.saturating_add(amount).min(max)
         } else {
-            self.scroll.saturating_sub(amount)
+            self.diff_view.scroll.saturating_sub(amount)
         };
     }
     fn scroll_geometry(&self, pane: Pane) -> Option<ScrollGeometry> {
@@ -431,7 +730,7 @@ impl App {
             Pane::Diff => (
                 self.diff_rect,
                 self.diff_row_heights().iter().sum(),
-                self.scroll,
+                self.diff_view.scroll,
             ),
         };
         let viewport = rect.height.saturating_sub(2) as usize;
@@ -462,7 +761,7 @@ impl App {
             let position = position.min(geometry.max_scroll);
             match pane {
                 Pane::Files => self.file_scroll = position,
-                Pane::Diff => self.scroll = position,
+                Pane::Diff => self.diff_view.scroll = position,
             }
         }
     }
@@ -481,7 +780,7 @@ impl App {
             self.set_scroll(drag.pane, position);
         }
     }
-    fn shortcut_positions(&self, width: u16) -> Vec<(String, KeyCode, u16, u16)> {
+    fn shortcut_positions(&self, width: u16) -> Vec<(String, KeyEvent, u16, u16)> {
         let mut result = Vec::new();
         let (mut x, mut y) = (0u16, 0u16);
         for (label, key) in self.shortcuts() {
@@ -503,47 +802,48 @@ impl App {
         result
     }
     fn move_diff(&mut self, down: bool, extend: bool) {
-        let Some(diff) = &self.diff else {
+        let Some(diff) = &self.diff_view.diff else {
             return;
         };
         if diff.rows.is_empty() {
             return;
         }
-        let previous = self.diff_cursor.min(diff.rows.len() - 1);
-        self.diff_cursor = if down {
+        let previous = self.diff_view.diff_cursor.min(diff.rows.len() - 1);
+        self.diff_view.diff_cursor = if down {
             (previous + 1).min(diff.rows.len() - 1)
         } else {
             previous.saturating_sub(1)
         };
         if extend {
-            if self.anchor.is_none() {
-                self.anchor = Some(previous);
+            if self.diff_view.anchor.is_none() {
+                self.diff_view.anchor = Some(previous);
             }
-            self.end = Some(self.diff_cursor);
-        } else if self.anchor.is_some() {
-            self.anchor = None;
-            self.end = None;
+            self.diff_view.end = Some(self.diff_view.diff_cursor);
+        } else if self.diff_view.anchor.is_some() {
+            self.diff_view.anchor = None;
+            self.diff_view.end = None;
         }
         let height = self.diff_rect.height.saturating_sub(2).max(1) as usize;
         let heights = self.diff_row_heights();
-        let start: usize = heights.iter().take(self.diff_cursor).sum();
-        let end = start + heights[self.diff_cursor];
-        if start < self.scroll {
-            self.scroll = start;
-        } else if end > self.scroll + height {
-            self.scroll = start.max(end.saturating_sub(height));
+        let start: usize = heights.iter().take(self.diff_view.diff_cursor).sum();
+        let end = start + heights[self.diff_view.diff_cursor];
+        if start < self.diff_view.scroll {
+            self.diff_view.scroll = start;
+        } else if end > self.diff_view.scroll + height {
+            self.diff_view.scroll = start.max(end.saturating_sub(height));
         }
     }
     fn run_action(&mut self, action: Action) {
         if matches!(action, Action::Amend) {
-            if self.amend_message.is_some() {
-                if self.message.trim().is_empty() {
+            if self.editor.amend_message.is_some() {
+                if self.editor.message.trim().is_empty() {
                     self.notice = "Enter a commit subject".into();
-                    self.message_cursor = self.message.len();
-                    self.edit_message = true;
+                    self.editor.message_cursor = self.editor.message.len();
+                    self.editor.edit_message = true;
                     return;
                 }
-                self.confirm = Some(("Amend the last commit with staged changes?".into(), action));
+                self.overlay =
+                    Overlay::Confirm("Amend the last commit with staged changes?".into(), action);
                 return;
             }
             match self.repo.git(&["log", "-1", "--format=%B"], None) {
@@ -562,10 +862,22 @@ impl App {
                         }
                     };
                     self.repo.amend_base = Some(base);
-                    let draft = std::mem::replace(&mut self.message, subject.to_owned());
-                    self.amend_message = Some((subject.to_owned(), body.to_owned(), draft));
-                    self.edit_message = false;
-                    self.focus_diff = false;
+                    let draft = std::mem::replace(&mut self.editor.message, subject.to_owned());
+                    let original_body = body
+                        .strip_prefix('\n')
+                        .unwrap_or(body)
+                        .trim_end_matches('\n')
+                        .to_owned();
+                    let draft_body =
+                        std::mem::replace(&mut self.editor.body, original_body.clone());
+                    self.editor.amend_message = Some(AmendDraft {
+                        original_subject: subject.to_owned(),
+                        original_body,
+                        draft_subject: draft,
+                        draft_body,
+                    });
+                    self.editor.edit_message = false;
+                    self.diff_view.focus_diff = false;
                     if let Err(e) = self.refresh() {
                         self.notice = e;
                     }
@@ -585,19 +897,25 @@ impl App {
                 Action::Delete => "Delete from disk",
                 _ => "Discard all unstaged changes in",
             };
-            self.confirm = Some((
+            self.overlay = Overlay::Confirm(
                 format!("{label} {}?  [y] Yes  [n] Cancel", file.path),
                 action,
-            ));
+            );
             return;
         }
         self.perform(action, &file);
     }
     fn perform_confirmed(&mut self, action: Action) {
         if matches!(action, Action::Amend) {
-            let (subject, body, _) = self.amend_message.take().expect("amend editor state");
+            let draft = self
+                .editor
+                .amend_message
+                .take()
+                .expect("amend editor state");
             self.repo.amend_base = None;
-            let (args, input) = if self.message == subject {
+            let (args, input) = if self.editor.message == draft.original_subject
+                && self.editor.body == draft.original_body
+            {
                 (
                     vec![
                         "commit".into(),
@@ -608,7 +926,7 @@ impl App {
                     None,
                 )
             } else {
-                let message = format!("{}\n{}", self.message, body);
+                let message = self.commit_text();
                 (
                     vec![
                         "commit".into(),
@@ -623,6 +941,21 @@ impl App {
             self.start_commit(args, input, true);
         } else if let Some(file) = self.entry().cloned() {
             self.perform(action, &file);
+        }
+    }
+    fn cancel_amend(&mut self) {
+        if let Some(draft) = self.editor.amend_message.take() {
+            self.editor.message = draft.draft_subject;
+            self.editor.body = draft.draft_body;
+            self.repo.amend_base = None;
+            let _ = self.refresh();
+        }
+    }
+    fn commit_text(&self) -> String {
+        if self.editor.body.trim().is_empty() {
+            self.editor.message.clone()
+        } else {
+            format!("{}\n\n{}", self.editor.message, self.editor.body)
         }
     }
     fn start_commit(&mut self, args: Vec<String>, input: Option<Vec<u8>>, amend: bool) {
@@ -654,7 +987,8 @@ impl App {
         self.commit_work = None;
         match result {
             Ok(_) => {
-                self.message.clear();
+                self.editor.message.clear();
+                self.editor.body.clear();
                 self.notice = if amend {
                     "Amended last commit"
                 } else {
@@ -670,8 +1004,8 @@ impl App {
     }
     fn perform(&mut self, action: Action, file: &FileEntry) {
         let line_action = matches!(action, Action::Stage | Action::Unstage | Action::Revert);
-        let previous_scroll = self.scroll;
-        let previous_cursor = self.diff_cursor;
+        let previous_scroll = self.diff_view.scroll;
+        let previous_cursor = self.diff_view.diff_cursor;
         let result = match action {
             Action::Amend => unreachable!("amend is handled separately"),
             Action::Stage | Action::Unstage | Action::Revert => {
@@ -680,7 +1014,7 @@ impl App {
                     Action::Unstage => Operation::Unstage,
                     _ => Operation::Revert,
                 };
-                match &self.diff {
+                match &self.diff_view.diff {
                     Some(d) => self.repo.apply_lines(file, d, &self.action_rows(), op),
                     None => Err("No diff selected".into()),
                 }
@@ -745,9 +1079,10 @@ impl App {
                     {
                         let count: usize = self.diff_row_heights().iter().sum();
                         let visible = self.diff_rect.height.saturating_sub(2) as usize;
-                        self.scroll = previous_scroll.min(count.saturating_sub(visible));
-                        self.diff_cursor = previous_cursor.min(
-                            self.diff
+                        self.diff_view.scroll = previous_scroll.min(count.saturating_sub(visible));
+                        self.diff_view.diff_cursor = previous_cursor.min(
+                            self.diff_view
+                                .diff
                                 .as_ref()
                                 .map_or(0, |diff| diff.rows.len().saturating_sub(1)),
                         );
@@ -765,7 +1100,7 @@ impl App {
                 if selected {
                     v.push(("Copy selected lines".into(), Action::CopyLines));
                 }
-                if f.code == 'M' {
+                if f.code == 'M' || f.area == Area::Untracked {
                     match f.area {
                         Area::Modified => {
                             v.push((
@@ -787,6 +1122,15 @@ impl App {
                                 Action::Revert,
                             ));
                         }
+                        Area::Untracked => v.push((
+                            if selected {
+                                "Stage selected lines"
+                            } else {
+                                "Stage current hunk"
+                            }
+                            .into(),
+                            Action::Stage,
+                        )),
                         Area::Staged => v.push((
                             if selected {
                                 "Unstage selected lines"
@@ -819,9 +1163,9 @@ impl App {
         if self.commit_work.is_some() {
             return;
         }
-        if self.error.is_some() {
+        if matches!(self.overlay, Overlay::Error(..)) {
             match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.error = None,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.overlay = Overlay::None,
                 KeyCode::Down => self.error_scroll = self.error_scroll.saturating_add(1),
                 KeyCode::Up => self.error_scroll = self.error_scroll.saturating_sub(1),
                 KeyCode::PageDown => self.error_scroll = self.error_scroll.saturating_add(10),
@@ -830,52 +1174,51 @@ impl App {
             }
             return;
         }
-        if self.help_open {
+        if matches!(self.overlay, Overlay::Help) {
             match k.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => self.help_open = false,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                    self.overlay = Overlay::None
+                }
                 KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
                 KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
                 _ => {}
             }
             return;
         }
-        if let Some((_, a)) = self.confirm.clone() {
+        if let Overlay::Confirm(_, a) = self.overlay.clone() {
             match k.code {
                 KeyCode::Char('y' | 'Y') => {
-                    self.confirm = None;
+                    self.overlay = Overlay::None;
                     self.perform_confirmed(a);
                 }
                 KeyCode::Char('n' | 'N') | KeyCode::Esc => {
-                    self.confirm = None;
+                    self.overlay = Overlay::None;
                     if matches!(a, Action::Amend) {
-                        if let Some((_, _, draft)) = self.amend_message.take() {
-                            self.message = draft;
-                            self.repo.amend_base = None;
-                            let _ = self.refresh();
-                        }
+                        self.cancel_amend();
                     }
                 }
                 _ => {}
             }
             return;
         }
-        if self.menu.is_some() {
+        if matches!(self.overlay, Overlay::Menu(..)) {
             match k.code {
-                KeyCode::Esc => self.menu = None,
+                KeyCode::Esc => self.overlay = Overlay::None,
                 KeyCode::Up => self.menu_cursor = self.menu_cursor.saturating_sub(1),
                 KeyCode::Down => {
-                    if let Some((_, _, items)) = &self.menu {
+                    if let Overlay::Menu((_, _, items)) = &self.overlay {
                         self.menu_cursor =
                             (self.menu_cursor + 1).min(items.len().saturating_sub(1));
                     }
                 }
                 KeyCode::Enter => {
-                    let action = self
-                        .menu
-                        .as_ref()
-                        .and_then(|(_, _, items)| items.get(self.menu_cursor))
-                        .map(|(_, action)| *action);
-                    self.menu = None;
+                    let action = match &self.overlay {
+                        Overlay::Menu((_, _, items)) => {
+                            items.get(self.menu_cursor).map(|(_, action)| *action)
+                        }
+                        _ => None,
+                    };
+                    self.overlay = Overlay::None;
                     if let Some(action) = action {
                         self.run_action(action);
                     }
@@ -884,92 +1227,71 @@ impl App {
             }
             return;
         }
-        if self.edit_message {
+        if self.filter_edit {
             match k.code {
-                KeyCode::Esc => {
-                    self.edit_message = false;
-                    if let Some((_, _, draft)) = self.amend_message.take() {
-                        self.message = draft;
-                        self.repo.amend_base = None;
-                        let _ = self.refresh();
-                    }
+                KeyCode::Esc | KeyCode::Enter => self.filter_edit = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                    self.update_filter();
                 }
-                KeyCode::Tab if self.amend_message.is_some() => {
-                    self.edit_message = false;
-                    self.focus_diff = false;
-                }
-                KeyCode::Enter => {
-                    if self.message.trim().is_empty() {
-                        self.notice = "Enter a commit message first".into();
-                    } else if self.amend_message.is_some() {
-                        self.edit_message = false;
-                        self.run_action(Action::Amend);
-                    } else if !self.files.iter().any(|f| f.area == Area::Staged) {
-                        self.notice = "Nothing staged; choose files or lines first".into();
-                    } else {
-                        self.edit_message = false;
-                        self.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
-                    }
-                }
-                KeyCode::Home => self.message_cursor = 0,
-                KeyCode::End => self.message_cursor = self.message.len(),
-                KeyCode::Left => {
-                    self.message_cursor = self.message[..self.message_cursor]
-                        .char_indices()
-                        .last()
-                        .map_or(0, |(i, _)| i);
-                }
-                KeyCode::Right => {
-                    if let Some(c) = self.message[self.message_cursor..].chars().next() {
-                        self.message_cursor += c.len_utf8();
-                    }
-                }
-                KeyCode::Backspace if self.message_cursor > 0 => {
-                    let previous = self.message[..self.message_cursor]
-                        .char_indices()
-                        .last()
-                        .map_or(0, |(i, _)| i);
-                    self.message.drain(previous..self.message_cursor);
-                    self.message_cursor = previous;
-                }
-                KeyCode::Delete if self.message_cursor < self.message.len() => {
-                    self.message.remove(self.message_cursor);
-                }
-                KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.message.insert(self.message_cursor, c);
-                    self.message_cursor += c.len_utf8();
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.filter.push(c);
+                    self.update_filter();
                 }
                 _ => {}
             }
             return;
         }
+        if self.editor.edit_message {
+            self.edit_key(k);
+            return;
+        }
         if k.modifiers.contains(KeyModifiers::CONTROL) {
-            if k.code == KeyCode::Char('c') && self.focus_diff {
+            if k.code == KeyCode::Char('c') && self.diff_view.focus_diff {
                 self.run_action(Action::CopyLines);
             }
             return;
         }
+        if let KeyCode::Char(key @ ('s' | 'x' | 'y' | 'd')) = k.code {
+            if let Some((_, action)) = self
+                .menu_items(self.diff_view.focus_diff)
+                .into_iter()
+                .find(|(_, action)| action.shortcut() == key)
+            {
+                self.run_action(action);
+                return;
+            }
+        }
         match k.code {
-            KeyCode::Esc if self.amend_message.is_some() => {
-                if let Some((_, _, draft)) = self.amend_message.take() {
-                    self.message = draft;
-                    self.repo.amend_base = None;
-                }
-                let _ = self.refresh();
+            KeyCode::Esc if self.editor.amend_message.is_some() => {
+                self.cancel_amend();
+            }
+            KeyCode::Char('/') => {
+                self.filter_edit = true;
+                self.editor.edit_message = false;
+                self.diff_view.focus_diff = false;
+            }
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.update_filter();
             }
             KeyCode::Char('?') => {
-                self.help_open = true;
+                self.overlay = Overlay::Help;
                 self.help_scroll = 0;
             }
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Tab => self.focus_diff = !self.focus_diff,
-            KeyCode::Char(' ') if self.focus_diff => {
-                if self.anchor.is_some() {
-                    self.anchor = None;
-                    self.end = None;
-                } else if self.diff.is_some() {
-                    self.anchor = Some(self.diff_cursor);
-                    self.end = Some(self.diff_cursor);
+            KeyCode::Tab => self.diff_view.focus_diff = !self.diff_view.focus_diff,
+            KeyCode::Char(' ') if self.diff_view.focus_diff => {
+                if self.diff_view.anchor.is_some() {
+                    self.diff_view.anchor = None;
+                    self.diff_view.end = None;
+                } else if self.diff_view.diff.is_some() {
+                    self.diff_view.anchor = Some(self.diff_view.diff_cursor);
+                    self.diff_view.end = Some(self.diff_view.diff_cursor);
                 }
             }
             KeyCode::Char('r') => {
@@ -978,26 +1300,29 @@ impl App {
                 }
             }
             KeyCode::Char('m') => {
-                self.message_cursor = self.message.len();
-                self.edit_message = true;
+                self.editor.edit_body = false;
+                self.editor.message_cursor = self.editor.message.len();
+                self.editor.edit_message = true;
             }
             KeyCode::Char('A') => self.run_action(Action::Amend),
-            KeyCode::Char('c') if self.amend_message.is_some() => self.run_action(Action::Amend),
+            KeyCode::Char('c') if self.editor.amend_message.is_some() => {
+                self.run_action(Action::Amend)
+            }
             KeyCode::Char('c') => {
-                if self.message.trim().is_empty() {
+                if self.editor.message.trim().is_empty() {
                     self.notice = "Enter a commit message first (m)".into()
                 } else if !self.files.iter().any(|f| f.area == Area::Staged) {
                     self.notice = "Nothing staged; choose files or lines first".into()
                 } else {
                     self.start_commit(
-                        vec!["commit".into(), "-m".into(), self.message.clone()],
-                        None,
+                        vec!["commit".into(), "-F".into(), "-".into()],
+                        Some(self.commit_text().into_bytes()),
                         false,
                     );
                 }
             }
             KeyCode::Char('s') => {
-                let a = if self.focus_diff {
+                let a = if self.diff_view.focus_diff {
                     if self.entry().map(|f| f.area) == Some(Area::Staged) {
                         Action::Unstage
                     } else {
@@ -1011,57 +1336,89 @@ impl App {
                 self.run_action(a)
             }
             KeyCode::Char('u') => self.run_action(Action::Unstage),
-            KeyCode::Char('x') => self.run_action(if self.focus_diff {
+            KeyCode::Char('x') => self.run_action(if self.diff_view.focus_diff {
                 Action::Revert
             } else {
                 Action::RevertFile
             }),
             KeyCode::Char('a') => self.run_action(Action::StageFile),
             KeyCode::Char('d') => self.run_action(Action::Delete),
-            KeyCode::Char('y') => self.run_action(if self.focus_diff {
+            KeyCode::Char('y') => self.run_action(if self.diff_view.focus_diff {
                 Action::CopyLines
             } else {
                 Action::CopyPath
             }),
-            KeyCode::Down | KeyCode::Char('j') if self.focus_diff => {
+            KeyCode::Down | KeyCode::Char('j') if self.diff_view.focus_diff => {
                 self.move_diff(true, k.modifiers.contains(KeyModifiers::SHIFT))
             }
-            KeyCode::Up | KeyCode::Char('k') if self.focus_diff => {
+            KeyCode::Up | KeyCode::Char('k') if self.diff_view.focus_diff => {
                 self.move_diff(false, k.modifiers.contains(KeyModifiers::SHIFT))
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !self.files.is_empty() {
-                    self.file = (self.file + 1).min(self.files.len() - 1);
-                    self.load_diff();
-                    self.reveal_file();
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                let visible: Vec<usize> = self.file_rows().into_iter().flatten().collect();
+                if let Some(index) = visible.iter().position(|&i| i == self.file) {
+                    let next = if matches!(k.code, KeyCode::Down | KeyCode::Char('j')) {
+                        (index + 1).min(visible.len() - 1)
+                    } else {
+                        index.saturating_sub(1)
+                    };
+                    if visible[next] != self.file {
+                        self.file = visible[next];
+                        self.load_diff();
+                        self.reveal_file();
+                    }
                 }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                self.file = self.file.saturating_sub(1);
-                self.load_diff();
-                self.reveal_file();
             }
             KeyCode::PageDown => self.scroll_diff(true, 10),
             KeyCode::PageUp => self.scroll_diff(false, 10),
             _ => {}
         }
     }
+    fn edit_key(&mut self, k: KeyEvent) {
+        if self.editor.handle_body_key(k) {
+            return;
+        }
+        match k.code {
+            KeyCode::Esc => {
+                self.editor.edit_message = false;
+                self.cancel_amend();
+            }
+            KeyCode::Tab if self.editor.amend_message.is_some() => {
+                self.editor.edit_message = false;
+                self.diff_view.focus_diff = false;
+            }
+            KeyCode::Enter => {
+                if self.editor.message.trim().is_empty() {
+                    self.notice = "Enter a commit message first".into();
+                } else if self.editor.amend_message.is_some() {
+                    self.editor.edit_message = false;
+                    self.run_action(Action::Amend);
+                } else if !self.files.iter().any(|f| f.area == Area::Staged) {
+                    self.notice = "Nothing staged; choose files or lines first".into();
+                } else {
+                    self.editor.edit_message = false;
+                    self.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+                }
+            }
+            _ => self.editor.handle_subject_key(k),
+        }
+    }
     fn mouse(&mut self, m: MouseEvent) {
         if self.commit_work.is_some() {
             return;
         }
-        if self.error.is_some() {
+        if matches!(self.overlay, Overlay::Error(..)) {
             match m.kind {
                 MouseEventKind::ScrollDown => {
                     self.error_scroll = self.error_scroll.saturating_add(1)
                 }
                 MouseEventKind::ScrollUp => self.error_scroll = self.error_scroll.saturating_sub(1),
-                MouseEventKind::Down(MouseButton::Left) => self.error = None,
+                MouseEventKind::Down(MouseButton::Left) => self.overlay = Overlay::None,
                 _ => {}
             }
             return;
         }
-        if self.help_open {
+        if matches!(self.overlay, Overlay::Help) {
             match m.kind {
                 MouseEventKind::ScrollDown => self.help_scroll = self.help_scroll.saturating_add(1),
                 MouseEventKind::ScrollUp => self.help_scroll = self.help_scroll.saturating_sub(1),
@@ -1069,26 +1426,22 @@ impl App {
             }
             return;
         }
-        if let Some((_, action)) = self.confirm.clone() {
+        if let Overlay::Confirm(_, action) = self.overlay.clone() {
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
                 let (yes, cancel) = confirmation_buttons(self.confirm_rect);
                 if inside(yes, m.column, m.row) {
-                    self.confirm = None;
+                    self.overlay = Overlay::None;
                     self.perform_confirmed(action);
                 } else if inside(cancel, m.column, m.row) {
-                    self.confirm = None;
+                    self.overlay = Overlay::None;
                     if matches!(action, Action::Amend) {
-                        if let Some((_, _, draft)) = self.amend_message.take() {
-                            self.message = draft;
-                            self.repo.amend_base = None;
-                            let _ = self.refresh();
-                        }
+                        self.cancel_amend();
                     }
                 }
             }
             return;
         }
-        if let Some((_, _, items)) = self.menu.clone() {
+        if let Overlay::Menu((_, _, items)) = self.overlay.clone() {
             let rect = self.menu_rect;
             let item = if m.column > rect.x
                 && m.column < rect.right().saturating_sub(1)
@@ -1106,7 +1459,7 @@ impl App {
                 }
             }
             if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.menu = None;
+                self.overlay = Overlay::None;
                 if let Some(i) = item {
                     self.run_action(items[i].1);
                 }
@@ -1121,24 +1474,32 @@ impl App {
             }
             return;
         }
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && m.row == self.files_rect.y
+            && m.column >= self.files_rect.x
+            && m.column < self.files_rect.right()
+        {
+            self.filter_edit = true;
+            self.editor.edit_message = false;
+            self.diff_view.focus_diff = false;
+            return;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && self.filter_edit {
+            self.filter_edit = false;
+        }
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let footer = self.footer_rect;
             if m.row > footer.y && m.row < footer.bottom() {
                 let x = m.column.saturating_sub(footer.x);
                 let y = m.row - footer.y - 1;
-                if let Some((label, key, _, _)) = self
+                if let Some((_, key, _, _)) = self
                     .shortcut_positions(footer.width)
                     .into_iter()
                     .find(|(label, _, left, top)| {
                         *top == y && x >= *left && x < *left + label.chars().count() as u16
                     })
                 {
-                    let modifiers = if label.contains("Shift+") {
-                        KeyModifiers::SHIFT
-                    } else {
-                        KeyModifiers::NONE
-                    };
-                    self.key(KeyEvent::new(key, modifiers));
+                    self.key(key);
                     return;
                 }
             }
@@ -1147,8 +1508,10 @@ impl App {
                 && m.row >= self.commit_rect.y
                 && m.row < self.commit_rect.bottom()
             {
-                self.message_cursor = self.message.len();
-                self.edit_message = true;
+                self.editor.message_cursor = self.editor.message.len();
+                self.editor.edit_body = m.row >= self.commit_rect.y + 3;
+                self.editor.body_cursor = self.editor.body.len();
+                self.editor.edit_message = true;
                 return;
             }
         }
@@ -1157,11 +1520,11 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Down(MouseButton::Right)
         ) {
             if inside(self.files_rect, m.column, m.row) {
-                self.focus_diff = false;
-                self.edit_message = false;
+                self.diff_view.focus_diff = false;
+                self.editor.edit_message = false;
             } else if inside(self.diff_rect, m.column, m.row) {
-                self.focus_diff = true;
-                self.edit_message = false;
+                self.diff_view.focus_diff = true;
+                self.editor.edit_message = false;
             }
         }
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
@@ -1174,13 +1537,13 @@ impl App {
                         if m.row == g.rect.y + 1 {
                             let position = match pane {
                                 Pane::Files => self.file_scroll,
-                                Pane::Diff => self.scroll,
+                                Pane::Diff => self.diff_view.scroll,
                             };
                             self.set_scroll(pane, position.saturating_sub(1));
                         } else if m.row == g.rect.bottom().saturating_sub(2) {
                             let position = match pane {
                                 Pane::Files => self.file_scroll,
-                                Pane::Diff => self.scroll,
+                                Pane::Diff => self.diff_view.scroll,
                             };
                             self.set_scroll(pane, position.saturating_add(1));
                         } else {
@@ -1211,7 +1574,7 @@ impl App {
                     let n = self.file_scroll + (m.row - self.files_rect.y - 1) as usize;
                     if let Some(Some(index)) = self.file_rows().get(n) {
                         self.file = *index;
-                        self.focus_diff = false;
+                        self.diff_view.focus_diff = false;
                         self.load_diff();
                         if matches!(m.kind, MouseEventKind::Down(MouseButton::Right)) {
                             self.open_menu(m.column, m.row, false)
@@ -1227,28 +1590,28 @@ impl App {
                 _ => {}
             }
         } else if contains(self.diff_rect, m.column, m.row) {
-            let visual_row = self.scroll + (m.row - self.diff_rect.y - 1) as usize;
+            let visual_row = self.diff_view.scroll + (m.row - self.diff_rect.y - 1) as usize;
             let row = self.diff_row_at(visual_row);
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    self.focus_diff = true;
+                    self.diff_view.focus_diff = true;
                     if let Some(row) = row {
-                        self.diff_cursor = row;
-                        self.anchor = Some(row);
-                        self.end = Some(row);
-                        self.dragging = true;
+                        self.diff_view.diff_cursor = row;
+                        self.diff_view.anchor = Some(row);
+                        self.diff_view.end = Some(row);
+                        self.diff_view.dragging = true;
                     }
                 }
-                MouseEventKind::Drag(MouseButton::Left) if self.dragging => {
+                MouseEventKind::Drag(MouseButton::Left) if self.diff_view.dragging => {
                     if let Some(row) = row {
-                        self.end = Some(row);
+                        self.diff_view.end = Some(row);
                     }
                 }
-                MouseEventKind::Up(MouseButton::Left) => self.dragging = false,
+                MouseEventKind::Up(MouseButton::Left) => self.diff_view.dragging = false,
                 MouseEventKind::Down(MouseButton::Right) => {
                     if let Some(row) = row {
-                        self.focus_diff = true;
-                        self.diff_cursor = row;
+                        self.diff_view.focus_diff = true;
+                        self.diff_view.diff_cursor = row;
                         self.open_menu(m.column, m.row, true)
                     }
                 }
@@ -1257,7 +1620,7 @@ impl App {
                 _ => {}
             }
         } else if matches!(m.kind, MouseEventKind::Up(MouseButton::Left)) {
-            self.dragging = false;
+            self.diff_view.dragging = false;
         }
     }
 }
@@ -1284,456 +1647,7 @@ fn confirmation_buttons(rect: Rect) -> (Rect, Rect) {
         ),
     )
 }
-fn ui(f: &mut Frame, app: &mut App) {
-    let full = f.area();
-    let vertical = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Min(6),
-        Constraint::Length(3),
-        Constraint::Length(3),
-    ])
-    .split(full);
-    app.footer_rect = vertical[3];
-    app.commit_rect = vertical[2];
-    let root = format!(" {}  │  {} ", app.repo.root.display(), app.repo.branch());
-    f.render_widget(
-        Paragraph::new(root)
-            .block(Block::bordered().title(" Git Soda "))
-            .style(
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        vertical[0],
-    );
-    let file_width = (full.width * 35 / 100).max(25).min(full.width / 2);
-    let columns =
-        Layout::horizontal([Constraint::Length(file_width), Constraint::Min(0)]).split(vertical[1]);
-    app.files_rect = columns[0];
-    app.diff_rect = columns[1];
-    let diff_height = app.diff_rect.height.saturating_sub(2) as usize;
-    let diff_length: usize = app.diff_row_heights().iter().sum();
-    app.scroll = app.scroll.min(diff_length.saturating_sub(diff_height));
-    let entries = app.file_rows();
-    let labels: Vec<ListItem> = entries
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| match entry {
-            Some(index) => {
-                let file = &app.files[*index];
-                ListItem::new(Line::from(format!("  {} {}", file.code, file.path))).style(
-                    if *index == app.file {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default()
-                    },
-                )
-            }
-            None => {
-                let file = &app.files[entries[i + 1].unwrap()];
-                let (label, color) = match file.area {
-                    Area::Staged => ("STAGED", Color::Green),
-                    Area::Modified => ("MODIFIED", Color::Yellow),
-                    Area::Untracked => ("UNTRACKED", Color::Cyan),
-                    Area::Conflict => ("CONFLICT", Color::Red),
-                };
-                ListItem::new(Line::styled(
-                    format!("  {label}"),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ))
-            }
-        })
-        .collect();
-    let mut state = ListState::default();
-    state.select(None);
-    *state.offset_mut() = app.file_scroll;
-    f.render_stateful_widget(
-        List::new(labels)
-            .block(
-                Block::bordered()
-                    .title(" Files · click / right-click ")
-                    .border_style(
-                        Style::default().fg(if !app.focus_diff && !app.edit_message {
-                            Color::Cyan
-                        } else {
-                            Color::DarkGray
-                        }),
-                    ),
-            )
-            .highlight_style(
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("▶ "),
-        columns[0],
-        &mut state,
-    );
-    app.file_scroll = state.offset();
-    if entries.len() > columns[0].height.saturating_sub(2) as usize {
-        let mut bar = ScrollbarState::new(
-            entries
-                .len()
-                .saturating_sub(columns[0].height.saturating_sub(2) as usize)
-                + 1,
-        )
-        .viewport_content_length(columns[0].height.saturating_sub(2) as usize)
-        .position(app.file_scroll);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight),
-            columns[0].inner(Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut bar,
-        );
-    }
-    let filename = app
-        .entry()
-        .map(|x| x.path.as_str())
-        .unwrap_or("Select a file");
-    let mut rendered: Vec<Line> = Vec::new();
-    let heights = app.diff_row_heights();
-    let first = app.diff_row_at(app.scroll).unwrap_or(0);
-    let offset = app.scroll.saturating_sub(heights.iter().take(first).sum());
-    if let Some(diff) = &app.diff {
-        let extension = std::path::Path::new(filename)
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let syntax = app
-            .syntax
-            .find_syntax_by_extension(extension)
-            .unwrap_or_else(|| app.syntax.find_syntax_plain_text());
-        let theme = app
-            .themes
-            .themes
-            .get("base16-ocean.dark")
-            .or_else(|| app.themes.themes.values().next());
-        let mut highlighter = theme.map(|t| HighlightLines::new(syntax, t));
-        let range = app.anchor.zip(app.end).map(|(a, b)| (a.min(b), a.max(b)));
-        for (i, row) in diff
-            .rows
-            .iter()
-            .enumerate()
-            .skip(first)
-            .take(columns[1].height.saturating_sub(2) as usize + 1)
-        {
-            let selected = range.map(|(a, b)| i >= a && i <= b).unwrap_or(false);
-            let prefix = row.text.chars().next().unwrap_or(' ');
-            let bg = if selected {
-                Color::Rgb(45, 90, 160)
-            } else if app.focus_diff && i == app.diff_cursor {
-                Color::Rgb(58, 65, 78)
-            } else if prefix == '+' {
-                Color::Rgb(15, 48, 35)
-            } else if prefix == '-' {
-                Color::Rgb(59, 28, 34)
-            } else {
-                Color::Reset
-            };
-            let mut spans = Vec::new();
-            if matches!(prefix, '+' | '-' | ' ')
-                && !row.text.starts_with("+++")
-                && !row.text.starts_with("---")
-            {
-                let mark = if prefix == '+' {
-                    Color::LightGreen
-                } else if prefix == '-' {
-                    Color::LightRed
-                } else {
-                    Color::DarkGray
-                };
-                spans.push(Span::styled(
-                    prefix.to_string(),
-                    Style::default()
-                        .fg(if selected { Color::White } else { mark })
-                        .bg(bg),
-                ));
-                let code = row.text.get(1..).unwrap_or("");
-                if let Some(h) = highlighter.as_mut() {
-                    match h.highlight_line(code, &app.syntax) {
-                        Ok(parts) => {
-                            for (style, text) in parts {
-                                let c = style.foreground;
-                                spans.push(Span::styled(
-                                    text.to_owned(),
-                                    Style::default()
-                                        .fg(if selected {
-                                            Color::White
-                                        } else {
-                                            Color::Rgb(c.r, c.g, c.b)
-                                        })
-                                        .bg(bg),
-                                ))
-                            }
-                        }
-                        Err(_) => {
-                            spans.push(Span::styled(code.to_string(), Style::default().bg(bg)))
-                        }
-                    }
-                } else {
-                    spans.push(Span::styled(code.to_string(), Style::default().bg(bg)))
-                }
-            } else {
-                let fg = if row.text.starts_with("@@") {
-                    Color::Cyan
-                } else {
-                    Color::DarkGray
-                };
-                spans.push(Span::styled(
-                    row.text.clone(),
-                    Style::default()
-                        .fg(if selected { Color::White } else { fg })
-                        .bg(bg),
-                ))
-            }
-            rendered.push(Line::from(spans).style(Style::default().bg(bg)));
-        }
-    }
-    f.render_widget(
-        Paragraph::new(rendered)
-            .wrap(Wrap { trim: false })
-            .scroll((offset.min(u16::MAX as usize) as u16, 0))
-            .block(
-                Block::bordered()
-                    .title(format!(
-                        " Diff · {} · drag to select · right-click ",
-                        filename
-                    ))
-                    .border_style(Style::default().fg(if app.focus_diff && !app.edit_message {
-                        Color::Cyan
-                    } else {
-                        Color::DarkGray
-                    })),
-            ),
-        columns[1],
-    );
-    if app.diff.is_some() {
-        let visible = columns[1].height.saturating_sub(2) as usize;
-        let count: usize = heights.iter().sum();
-        if count > visible {
-            let mut bar = ScrollbarState::new(count.saturating_sub(visible) + 1)
-                .viewport_content_length(visible)
-                .position(app.scroll);
-            f.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight),
-                columns[1].inner(Margin {
-                    vertical: 1,
-                    horizontal: 0,
-                }),
-                &mut bar,
-            );
-        }
-    }
-    let prompt = if app.edit_message && app.amend_message.is_some() {
-        "Amend subject (Tab to files, Esc to cancel):"
-    } else if app.edit_message {
-        "Commit message (Enter to commit):"
-    } else {
-        "Commit message (m to edit, c to commit staged):"
-    };
-    let message_width = vertical[2].width.saturating_sub(2) as usize;
-    let cursor_width = if app.edit_message {
-        UnicodeWidthStr::width(&app.message[..app.message_cursor])
-    } else {
-        0
-    };
-    let message_scroll = cursor_width.saturating_sub(message_width.saturating_sub(1));
-    f.render_widget(
-        Paragraph::new(app.message.as_str())
-            .scroll((0, message_scroll.min(u16::MAX as usize) as u16))
-            .block(Block::bordered().title(prompt))
-            .style(Style::default().fg(if app.edit_message {
-                Color::Yellow
-            } else {
-                Color::White
-            })),
-        vertical[2],
-    );
-    if app.edit_message
-        && app.confirm.is_none()
-        && app.menu.is_none()
-        && message_width > 0
-        && vertical[2].height > 2
-    {
-        f.set_cursor_position((
-            vertical[2].x + 1 + (cursor_width - message_scroll) as u16,
-            vertical[2].y + 1,
-        ));
-    }
-    let notice = if let Some(work) = &app.commit_work {
-        let spinner =
-            ['|', '/', '-', '\\'][(work.started.elapsed().as_millis() / 120 % 4) as usize];
-        format!(
-            "{spinner} {}… Git hooks may take a moment",
-            if work.amend {
-                "Amending commit"
-            } else {
-                "Committing"
-            }
-        )
-    } else {
-        app.notice.clone()
-    };
-    f.render_widget(
-        Paragraph::new(notice).style(Style::default().fg(Color::Gray)),
-        Rect::new(vertical[3].x, vertical[3].y, vertical[3].width, 1),
-    );
-    for (label, _, x, y) in app.shortcut_positions(vertical[3].width) {
-        let width = label.chars().count() as u16;
-        f.render_widget(
-            Paragraph::new(label).style(Style::default().fg(Color::Black).bg(Color::Cyan)),
-            Rect::new(vertical[3].x + x, vertical[3].y + 1 + y, width, 1),
-        );
-    }
-    if let Some((x, y, items)) = &app.menu {
-        let w = 30u16.min(full.width);
-        let h = (items.len() as u16 + 2).min(full.height);
-        let rect = Rect::new(
-            (*x).min(full.right().saturating_sub(w)),
-            (*y).min(full.bottom().saturating_sub(h)),
-            w,
-            h,
-        );
-        app.menu_rect = rect;
-        f.render_widget(Clear, rect);
-        f.render_widget(
-            List::new(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (s, _))| {
-                        ListItem::new(s.as_str()).style(if i == app.menu_cursor {
-                            Style::default().fg(Color::Black).bg(Color::Cyan)
-                        } else {
-                            Style::default()
-                        })
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .block(Block::bordered().title(" Actions "))
-            .style(Style::default().bg(Color::Rgb(25, 33, 45)).fg(Color::White)),
-            rect,
-        );
-    }
-    if let Some((text, _)) = &app.confirm {
-        let w = full.width.saturating_sub(2).min(100);
-        let inner = w.saturating_sub(2).max(1);
-        let lines = Paragraph::new(text.as_str())
-            .wrap(Wrap { trim: true })
-            .line_count(inner) as u16;
-        let h = (lines.saturating_add(4)).min(full.height);
-        let rect = Rect::new(
-            full.x + (full.width - w) / 2,
-            full.y + (full.height - h) / 2,
-            w,
-            h,
-        );
-        app.confirm_rect = rect;
-        f.render_widget(Clear, rect);
-        f.render_widget(
-            Block::bordered()
-                .title(" Confirm · y / n / Esc ")
-                .style(Style::default().fg(Color::Yellow)),
-            rect,
-        );
-        let content = Rect::new(
-            rect.x.saturating_add(1),
-            rect.y.saturating_add(1),
-            rect.width.saturating_sub(2),
-            rect.height.saturating_sub(4),
-        );
-        f.render_widget(
-            Paragraph::new(text.as_str()).wrap(Wrap { trim: true }),
-            content,
-        );
-        let (yes, cancel) = confirmation_buttons(rect);
-        f.render_widget(
-            Paragraph::new("[y Yes]").style(Style::default().fg(Color::Black).bg(Color::Yellow)),
-            yes,
-        );
-        f.render_widget(
-            Paragraph::new("[n Cancel] ")
-                .style(Style::default().fg(Color::Black).bg(Color::Yellow)),
-            cancel,
-        );
-    }
-    if let Some(error) = &app.error {
-        let w = full.width.saturating_sub(2).min(100);
-        let h = full.height.saturating_sub(2).min(16);
-        let rect = Rect::new(
-            full.x + (full.width - w) / 2,
-            full.y + (full.height - h) / 2,
-            w,
-            h,
-        );
-        let paragraph = Paragraph::new(error.as_str()).wrap(Wrap { trim: false });
-        let count = paragraph.line_count(w.saturating_sub(2).max(1));
-        app.error_scroll = app
-            .error_scroll
-            .min(count.saturating_sub(h.saturating_sub(2) as usize) as u16);
-        f.render_widget(Clear, rect);
-        f.render_widget(
-            paragraph.scroll((app.error_scroll, 0)).block(
-                Block::bordered()
-                    .title(" Error · ↑↓ scroll · Esc close ")
-                    .style(Style::default().fg(Color::Yellow)),
-            ),
-            rect,
-        );
-    }
-    if app.help_open {
-        let w = full.width.saturating_sub(2).min(70);
-        let h = full.height.saturating_sub(2).min(21);
-        let rect = Rect::new(
-            full.x + (full.width - w) / 2,
-            full.y + (full.height - h) / 2,
-            w,
-            h,
-        );
-        let lines = [
-            "GLOBAL",
-            "?       Open / close shortcuts",
-            "Tab     Switch files / diff",
-            "m       Edit commit subject",
-            "c       Commit staged changes",
-            "A       Amend last commit",
-            "r       Refresh     q   Quit",
-            "",
-            "FILES",
-            "↑ / ↓   Move selection (also j / k)",
-            "s       Stage / unstage file",
-            "x       Revert file     d   Delete file",
-            "y       Copy path",
-            "",
-            "DIFF",
-            "↑ / ↓   Move cursor (also j / k)",
-            "Space   Select / clear line",
-            "Shift+↑ / ↓  Extend selection",
-            "s       Stage / unstage selection or hunk",
-            "x       Revert selection or hunk",
-            "y / Ctrl+C   Copy selected lines",
-            "PgUp / PgDn  Scroll diff",
-            "",
-            "Mouse: click a file, drag to select, right-click for actions.",
-            "↑ / ↓ or mouse wheel scroll this help · Esc closes",
-        ];
-        let max_scroll = lines.len().saturating_sub(h.saturating_sub(2) as usize) as u16;
-        app.help_scroll = app.help_scroll.min(max_scroll);
-        f.render_widget(Clear, rect);
-        f.render_widget(
-            Paragraph::new(lines.join("\n"))
-                .scroll((app.help_scroll, 0))
-                .block(Block::bordered().title(" Keyboard shortcuts · Esc close ")),
-            rect,
-        );
-    }
-}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
@@ -1783,6 +1697,18 @@ mod ui_tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+    fn test_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
     fn wait_for_commit(app: &mut App) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while app.commit_work.is_some() && Instant::now() < deadline {
@@ -1790,6 +1716,69 @@ mod ui_tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(app.commit_work.is_none(), "commit did not finish");
+    }
+    #[test]
+    fn filter_navigates_matching_files_and_never_targets_hidden_files() {
+        let path = test_path("git-soda-filter");
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        for file in ["alpha.txt", "beta.txt", "beta-two.txt"] {
+            fs::write(path.join(file), "text\n").unwrap();
+        }
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for c in "BETA".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert_eq!(app.file_rows().into_iter().flatten().count(), 2);
+        assert!(app.entry().unwrap().path.starts_with("beta"));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.entry().unwrap().path, "beta.txt");
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app
+            .files
+            .iter()
+            .any(|f| f.path == "beta.txt" && f.area == Area::Staged));
+        assert!(!app
+            .files
+            .iter()
+            .any(|f| f.path == "alpha.txt" && f.area == Area::Staged));
+        app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+        assert!(app.entry().is_none());
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert_eq!(app.notice, "Select a file first");
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.filter.is_empty());
+        assert!(app.entry().is_some());
+    }
+    #[test]
+    fn wrapped_heights_are_cached_and_invalidated_for_width_and_diff() {
+        let path = test_path("git-soda-wrap-cache");
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(path.join("a"), format!("{}\n", "words ".repeat(30))).unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        app.diff_rect = Rect::new(0, 0, 30, 20);
+        let first = app.diff_row_heights();
+        assert!(Rc::ptr_eq(&first, &app.diff_row_heights()));
+        app.diff_rect.width = 60;
+        let resized = app.diff_row_heights();
+        assert!(!Rc::ptr_eq(&first, &resized));
+        assert_ne!(first.as_ref(), resized.as_ref());
+        fs::write(path.join("a"), "changed\n").unwrap();
+        app.refresh().unwrap();
+        assert!(!Rc::ptr_eq(&resized, &app.diff_row_heights()));
     }
     #[test]
     fn confirmation_buttons_remain_separate_from_wrapped_text() {
@@ -1801,15 +1790,7 @@ mod ui_tests {
     }
     #[test]
     fn hovering_menu_item_highlights_that_row() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-menu-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-menu");
         assert!(Command::new("git")
             .current_dir(&path)
             .args(["init", "-q"])
@@ -1817,7 +1798,7 @@ mod ui_tests {
             .unwrap()
             .success());
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
-        app.menu = Some((
+        app.overlay = Overlay::Menu((
             10,
             5,
             vec![
@@ -1840,15 +1821,7 @@ mod ui_tests {
     }
     #[test]
     fn enter_in_message_box_commits_staged_changes() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-enter-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-enter");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -1872,24 +1845,29 @@ mod ui_tests {
         for c in "subject".chars() {
             app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
         }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
+        for c in "first".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for c in "second".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         wait_for_commit(&mut app);
+        assert_eq!(
+            git(&["log", "-1", "--format=%B"]),
+            "subject\n\nfirst\nsecond\n\n"
+        );
         assert_eq!(git(&["log", "-1", "--format=%s"]), "subject\n");
-        assert!(!app.edit_message);
+        assert!(!app.editor.edit_message);
     }
     #[cfg(unix)]
     #[test]
     fn slow_failing_hook_shows_progress_and_preserves_message() {
         use std::os::unix::fs::PermissionsExt;
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-hook-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-hook");
         let git = |args: &[&str]| {
             assert!(Command::new("git")
                 .current_dir(&path)
@@ -1912,7 +1890,7 @@ mod ui_tests {
         .unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
-        app.message = "subject".into();
+        app.editor.message = "subject".into();
         app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
         assert!(app.commit_work.is_some());
         app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
@@ -1929,19 +1907,11 @@ mod ui_tests {
         assert!(screen.contains("Committing"));
         wait_for_commit(&mut app);
         assert!(app.notice.contains("hook-failed"));
-        assert_eq!(app.message, "subject");
+        assert_eq!(app.editor.message, "subject");
     }
     #[test]
     fn amend_preserves_or_replaces_message_and_includes_staged_changes() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-amend-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-amend");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -1965,11 +1935,11 @@ mod ui_tests {
         git(&["add", "a"]);
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
         app.run_action(Action::Amend);
-        assert!(!app.edit_message);
-        assert!(!app.focus_diff);
-        assert_eq!(app.message, "subject");
+        assert!(!app.editor.edit_message);
+        assert!(!app.diff_view.focus_diff);
+        assert_eq!(app.editor.message, "subject");
         app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
-        assert!(app.edit_message);
+        assert!(app.editor.edit_message);
         app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Char('é'), KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
@@ -1978,7 +1948,7 @@ mod ui_tests {
         app.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
-        assert_eq!(app.message, "subject");
+        assert_eq!(app.editor.message, "subject");
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|frame| ui(frame, &mut app)).unwrap();
         app.mouse(MouseEvent {
@@ -1987,28 +1957,28 @@ mod ui_tests {
             row: app.files_rect.y + 2,
             modifiers: KeyModifiers::NONE,
         });
-        assert!(!app.edit_message);
-        assert!(app.amend_message.is_some());
+        assert!(!app.editor.edit_message);
+        assert!(app.editor.amend_message.is_some());
         app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
-        assert!(!app.edit_message);
+        assert!(!app.editor.edit_message);
         assert!(app
             .files
             .iter()
             .any(|f| f.area == Area::Staged && f.path == "a"));
         app.run_action(Action::Amend);
-        assert!(app.confirm.is_some());
+        assert!(matches!(app.overlay, Overlay::Confirm(..)));
         app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
-        assert!(app.confirm.is_some());
+        assert!(matches!(app.overlay, Overlay::Confirm(..)));
         app.key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT));
         wait_for_commit(&mut app);
         assert_eq!(git(&["show", "HEAD:a"]), "after\n");
         assert_eq!(git(&["log", "-1", "--format=%B"]), "subject\n\nbody\n\n");
         app.run_action(Action::Amend);
-        app.message = "replacement".into();
+        app.editor.message = "replacement".into();
         app.key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-        assert!(app.confirm.is_some());
+        assert!(matches!(app.overlay, Overlay::Confirm(..)));
         app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
         wait_for_commit(&mut app);
         assert_eq!(
@@ -2019,15 +1989,7 @@ mod ui_tests {
     }
     #[test]
     fn amend_unstages_previous_commit_lines_into_worktree() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-amend-edit-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-amend-edit");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -2054,7 +2016,8 @@ mod ui_tests {
         app.run_action(Action::Amend);
         app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.files[0].area, Area::Staged);
-        app.diff_cursor = app
+        app.diff_view.diff_cursor = app
+            .diff_view
             .diff
             .as_ref()
             .unwrap()
@@ -2074,15 +2037,7 @@ mod ui_tests {
     }
     #[test]
     fn stage_current_hunk_without_selection() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-hunk-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-hunk");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -2108,7 +2063,8 @@ mod ui_tests {
             .replace("line 25\n", "second change\n");
         fs::write(path.join("a"), changed).unwrap();
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
-        app.diff_cursor = app
+        app.diff_view.diff_cursor = app
+            .diff_view
             .diff
             .as_ref()
             .unwrap()
@@ -2123,15 +2079,7 @@ mod ui_tests {
     }
     #[test]
     fn wrapped_diff_continuation_selects_original_line() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-wrap-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-wrap");
         assert!(Command::new("git")
             .current_dir(&path)
             .args(["init", "-q"])
@@ -2146,14 +2094,25 @@ mod ui_tests {
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
         let mut term = Terminal::new(TestBackend::new(60, 16)).unwrap();
         term.draw(|frame| ui(frame, &mut app)).unwrap();
-        assert!(app.diff_row_heights()[0] > 1);
+        let row_index = app
+            .diff_view
+            .diff
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .position(|row| row.text.contains("ENDMARKER"))
+            .unwrap();
+        let heights = app.diff_row_heights();
+        assert!(heights[row_index] > 1);
+        app.diff_view.scroll = heights.iter().take(row_index).sum();
         app.mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: app.diff_rect.x + 2,
             row: app.diff_rect.y + 2,
             modifiers: KeyModifiers::NONE,
         });
-        assert_eq!(app.anchor, Some(0));
+        assert_eq!(app.diff_view.anchor, Some(row_index));
         app.scroll_diff(true, 1000);
         term.draw(|frame| ui(frame, &mut app)).unwrap();
         let content: String = term
@@ -2167,15 +2126,7 @@ mod ui_tests {
     }
     #[test]
     fn staging_lines_keeps_diff_scroll_for_same_file() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-scroll-stage-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-scroll-stage");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -2203,21 +2154,22 @@ mod ui_tests {
         let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
         let mut term = Terminal::new(TestBackend::new(100, 15)).unwrap();
         term.draw(|frame| ui(frame, &mut app)).unwrap();
-        let rows = &app.diff.as_ref().unwrap().rows;
+        let rows = &app.diff_view.diff.as_ref().unwrap().rows;
         let start = rows.iter().position(|row| row.text == "-line 50").unwrap();
         let end = rows
             .iter()
             .position(|row| row.text == "+changed 50")
             .unwrap();
-        app.anchor = Some(start);
-        app.end = Some(end);
-        app.diff_cursor = end;
-        app.scroll = 10;
+        app.diff_view.anchor = Some(start);
+        app.diff_view.end = Some(end);
+        app.diff_view.diff_cursor = end;
+        app.diff_view.scroll = 10;
         app.run_action(Action::Stage);
         assert_eq!(app.entry().unwrap().area, Area::Modified);
-        assert_eq!(app.scroll, 10);
-        assert!(app.anchor.is_none());
+        assert_eq!(app.diff_view.scroll, 10);
+        assert!(app.diff_view.anchor.is_none());
         assert!(app
+            .diff_view
             .diff
             .as_ref()
             .unwrap()
@@ -2227,15 +2179,7 @@ mod ui_tests {
     }
     #[test]
     fn mouse_drag_selects_lines_and_stages_only_selection() {
-        let path = std::env::temp_dir().join(format!(
-            "git-soda-ui-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let path = test_path("git-soda-ui");
         let git = |args: &[&str]| {
             let out = Command::new("git")
                 .current_dir(&path)
@@ -2268,10 +2212,10 @@ mod ui_tests {
             .shortcuts()
             .iter()
             .any(|(label, _)| *label == "s Stage hunk"));
-        let diff = app.diff.as_ref().unwrap();
+        let diff = app.diff_view.diff.as_ref().unwrap();
         let added = diff.rows.iter().position(|row| row.text == "+new").unwrap();
         let removed = diff.rows.iter().position(|row| row.text == "-old").unwrap();
-        app.diff_cursor = removed;
+        app.diff_view.diff_cursor = removed;
         app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
         assert_eq!(app.selected(), (removed..=added).collect::<Vec<_>>());
         assert_eq!(app.selected_diff_text().unwrap(), "-old\n+new");
@@ -2288,6 +2232,20 @@ mod ui_tests {
         app.mouse(drag);
         app.mouse(up);
         assert_eq!(app.selected(), (removed..=added).collect::<Vec<_>>());
+        fs::write(path.join("unrelated"), "new\n").unwrap();
+        app.last_refresh = Instant::now() - Duration::from_secs(3);
+        app.poll_changes();
+        assert_eq!(app.selected(), (removed..=added).collect::<Vec<_>>());
+        assert_eq!(app.entry().unwrap().path, "a");
+        fs::write(path.join("a"), "one\nnewer\nlast\n").unwrap();
+        app.last_refresh = Instant::now() - Duration::from_secs(3);
+        app.poll_changes();
+        assert!(app.selected().is_empty());
+        assert!(app.notice.contains("selection cleared"));
+        fs::write(path.join("a"), "one\nnew\nlast\n").unwrap();
+        app.refresh().unwrap();
+        app.diff_view.anchor = Some(removed);
+        app.diff_view.end = Some(added);
         app.run_action(Action::Stage);
         assert_eq!(git(&["show", ":a"]), b"one\nnew\nlast\n");
         fs::write(path.join("new-file"), "untracked\n").unwrap();
@@ -2325,13 +2283,13 @@ mod ui_tests {
             app.files_rect.x + 1,
             app.files_rect.y,
         ));
-        assert!(!app.focus_diff);
+        assert!(!app.diff_view.focus_diff);
         app.mouse(event(
             MouseEventKind::Down(MouseButton::Left),
             app.diff_rect.x + 1,
             app.diff_rect.y,
         ));
-        assert!(app.focus_diff);
+        assert!(app.diff_view.focus_diff);
 
         // Drag the file scrollbar from its thumb to the bottom, even outside the pane.
         app.file_scroll = 0;
@@ -2350,7 +2308,7 @@ mod ui_tests {
             g.rect.bottom() + 2,
         ));
         assert_eq!(app.file_scroll, g.max_scroll);
-        assert!(!app.focus_diff);
+        assert!(!app.diff_view.focus_diff);
         assert!(app.scroll_drag.is_none());
 
         // A diff scrollbar moves independently and doesn't select diff lines.
@@ -2386,8 +2344,8 @@ mod ui_tests {
             x,
             g.rect.bottom() + 1,
         ));
-        assert_eq!(app.scroll, g.max_scroll);
-        assert!(app.focus_diff);
-        assert!(app.anchor.is_none());
+        assert_eq!(app.diff_view.scroll, g.max_scroll);
+        assert!(app.diff_view.focus_diff);
+        assert!(app.diff_view.anchor.is_none());
     }
 }

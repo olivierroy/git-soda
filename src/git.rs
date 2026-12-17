@@ -1,3 +1,4 @@
+use crate::patch::partial_patch;
 use std::{
     collections::BTreeMap,
     io::Write,
@@ -193,22 +194,29 @@ impl Repo {
         if entry.area == Area::Untracked {
             let bytes = std::fs::read(self.root.join(&entry.path)).map_err(|e| e.to_string())?;
             if bytes.len() > 2_000_000 {
-                return Err("File is too large to preview".into());
+                return Err("File is too large to preview; use whole-file actions".into());
             }
-            let text =
-                String::from_utf8(bytes).map_err(|_| "Binary file cannot be shown as text")?;
-            return Ok(Diff {
-                raw: String::new(),
-                rows: text
-                    .lines()
-                    .map(|line| DiffLine {
-                        text: format!("+{line}"),
-                        hunk: None,
-                        line: None,
-                    })
-                    .collect(),
-                hunks: vec![],
-            });
+            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                return Err("Binary file cannot be shown as text; use whole-file actions".into());
+            }
+            let output = Command::new("git")
+                .current_dir(&self.root)
+                .args([
+                    "diff",
+                    "--no-index",
+                    "--no-color",
+                    "--",
+                    "/dev/null",
+                    &entry.path,
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !matches!(output.status.code(), Some(0 | 1)) {
+                return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            }
+            return Ok(parse_diff(
+                String::from_utf8(output.stdout).map_err(|_| "Diff is not valid UTF-8")?,
+            ));
         }
         let mut args = vec![
             "--no-optional-locks",
@@ -241,11 +249,12 @@ impl Repo {
         if !matches!(
             (entry.area, op),
             (Area::Modified, Operation::Stage | Operation::Revert)
+                | (Area::Untracked, Operation::Stage)
                 | (Area::Staged, Operation::Unstage)
         ) {
             return Err("This operation is not available for this section".into());
         }
-        if entry.code != 'M' {
+        if entry.code != 'M' && entry.area != Area::Untracked {
             return Err("Line operations currently support modified tracked files; use whole-file actions for additions, renames, and deletions".into());
         }
         if self.diff(entry)?.raw != original.raw {
@@ -328,61 +337,6 @@ pub fn parse_diff(raw: String) -> Diff {
         }
     }
     Diff { raw, rows, hunks }
-}
-fn partial_patch(h: &Hunk, selected: &[usize], reverse: bool) -> Result<String, String> {
-    if h.lines.iter().any(|l| l.starts_with('\\')) {
-        return Err("Line operations on files without a final newline are not yet supported; use a whole-file action".into());
-    }
-    let first = h.lines.first().ok_or("Missing hunk header")?;
-    let parts: Vec<_> = first.split_whitespace().collect();
-    if parts.len() < 3 {
-        return Err("Invalid hunk header".into());
-    }
-    let start = parts[if reverse { 2 } else { 1 }]
-        .trim_start_matches(['-', '+'])
-        .split(',')
-        .next()
-        .ok_or("Invalid hunk start")?
-        .parse::<usize>()
-        .map_err(|_| "Invalid hunk start")?;
-    let mut old = 0usize;
-    let mut new = 0usize;
-    let mut body = Vec::new();
-    for (i, line) in h.lines.iter().enumerate().skip(1) {
-        let Some(first) = line.chars().next() else {
-            return Err("Malformed diff line".into());
-        };
-        let kind = if reverse {
-            match first {
-                '+' => '-',
-                '-' => '+',
-                x => x,
-            }
-        } else {
-            first
-        };
-        let text = &line[first.len_utf8()..];
-        if kind == ' ' || (kind == '-' && !selected.contains(&i)) {
-            body.push(format!(" {text}"));
-            old += 1;
-            new += 1;
-        } else if selected.contains(&i) {
-            if kind != '+' && kind != '-' {
-                return Err("Invalid selected line".into());
-            }
-            body.push(format!("{kind}{text}"));
-            if kind == '-' {
-                old += 1
-            } else {
-                new += 1
-            }
-        }
-    }
-    Ok(format!(
-        "{}\n@@ -{start},{old} +{start},{new} @@\n{}\n",
-        h.header.join("\n"),
-        body.join("\n")
-    ))
 }
 
 #[cfg(test)]
@@ -495,6 +449,48 @@ mod tests {
         assert!(files
             .iter()
             .any(|f| f.path == "file with spaces" && f.area == Area::Modified));
+    }
+    #[test]
+    fn stage_selected_lines_of_untracked_file_and_reject_stale_preview() {
+        let repo = setup();
+        let path = repo.root.join("new file");
+        fs::write(&path, "first\nsecond\nthird\n").unwrap();
+        let file = entry(&repo, Area::Untracked);
+        let diff = repo.diff(&file).unwrap();
+        let second = diff
+            .rows
+            .iter()
+            .position(|row| row.text == "+second")
+            .unwrap();
+        repo.apply_lines(&file, &diff, &[second], Operation::Stage)
+            .unwrap();
+        assert_eq!(repo.git(&["show", ":new file"], None).unwrap(), b"second\n");
+        assert_eq!(fs::read(path).unwrap(), b"first\nsecond\nthird\n");
+        assert!(repo
+            .apply_lines(&file, &diff, &[second], Operation::Stage)
+            .is_err());
+    }
+    #[test]
+    fn stage_both_sides_of_missing_newline_change() {
+        let repo = setup();
+        let path = repo.root.join("file with spaces");
+        fs::write(&path, "one\nold").unwrap();
+        repo.git(&["add", "--", "file with spaces"], None).unwrap();
+        repo.git(&["commit", "-qm", "no newline"], None).unwrap();
+        fs::write(&path, "one\nnew").unwrap();
+        let file = entry(&repo, Area::Modified);
+        let diff = repo.diff(&file).unwrap();
+        repo.apply_lines(
+            &file,
+            &diff,
+            &[find(&diff, '-'), find(&diff, '+')],
+            Operation::Stage,
+        )
+        .unwrap();
+        assert_eq!(
+            repo.git(&["show", ":file with spaces"], None).unwrap(),
+            b"one\nnew"
+        );
     }
     #[test]
     fn stages_selection_across_multiple_hunks() {
