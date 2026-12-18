@@ -113,6 +113,44 @@ struct CommitEditor {
     amend_message: Option<AmendDraft>,
 }
 
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn previous_word(text: &str, cursor: usize) -> usize {
+    let mut position = cursor;
+    for (index, c) in text[..cursor].char_indices().rev() {
+        if word_char(c) {
+            break;
+        }
+        position = index;
+    }
+    for (index, c) in text[..position].char_indices().rev() {
+        if !word_char(c) {
+            break;
+        }
+        position = index;
+    }
+    position
+}
+
+fn next_word(text: &str, cursor: usize) -> usize {
+    let mut position = cursor;
+    for c in text[position..].chars() {
+        if !word_char(c) {
+            break;
+        }
+        position += c.len_utf8();
+    }
+    for c in text[position..].chars() {
+        if word_char(c) {
+            break;
+        }
+        position += c.len_utf8();
+    }
+    position
+}
+
 impl CommitEditor {
     fn handle_body_key(&mut self, k: KeyEvent) -> bool {
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('b') {
@@ -128,6 +166,36 @@ impl CommitEditor {
                 KeyCode::Enter => {
                     self.body.insert(self.body_cursor, '\n');
                     self.body_cursor += 1;
+                }
+                KeyCode::Char('b') if k.modifiers.contains(KeyModifiers::ALT) => {
+                    self.body_cursor = previous_word(&self.body, self.body_cursor);
+                }
+                KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::ALT) => {
+                    self.body_cursor = next_word(&self.body, self.body_cursor);
+                }
+                KeyCode::Left if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.body_cursor = previous_word(&self.body, self.body_cursor);
+                }
+                KeyCode::Right if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.body_cursor = next_word(&self.body, self.body_cursor);
+                }
+                KeyCode::Up if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let start = self.body[..self.body_cursor]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    self.body_cursor = if start < self.body_cursor {
+                        start
+                    } else {
+                        start
+                            .checked_sub(1)
+                            .and_then(|i| self.body[..i].rfind('\n').map(|j| j + 1))
+                            .unwrap_or(0)
+                    };
+                }
+                KeyCode::Down if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.body_cursor = self.body[self.body_cursor..]
+                        .find('\n')
+                        .map_or(self.body.len(), |i| self.body_cursor + i + 1);
                 }
                 KeyCode::Left => {
                     self.body_cursor = self.body[..self.body_cursor]
@@ -201,6 +269,18 @@ impl CommitEditor {
         match k.code {
             KeyCode::Home => self.message_cursor = 0,
             KeyCode::End => self.message_cursor = self.message.len(),
+            KeyCode::Char('b') if k.modifiers.contains(KeyModifiers::ALT) => {
+                self.message_cursor = previous_word(&self.message, self.message_cursor);
+            }
+            KeyCode::Char('f') if k.modifiers.contains(KeyModifiers::ALT) => {
+                self.message_cursor = next_word(&self.message, self.message_cursor);
+            }
+            KeyCode::Left if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.message_cursor = previous_word(&self.message, self.message_cursor);
+            }
+            KeyCode::Right if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.message_cursor = next_word(&self.message, self.message_cursor);
+            }
             KeyCode::Left => {
                 self.message_cursor = self.message[..self.message_cursor]
                     .char_indices()
@@ -248,6 +328,8 @@ struct DiffView {
     dragging: bool,
     focus_diff: bool,
     diff_cursor: usize,
+    search: String,
+    search_edit: bool,
     scroll: usize,
     row_heights: RefCell<Option<(u16, Rc<[usize]>)>>,
 }
@@ -260,6 +342,8 @@ struct App {
     filter_edit: bool,
     diff_view: DiffView,
     scroll_drag: Option<ScrollDrag>,
+    divider_dragging: bool,
+    file_pane_width: Option<u16>,
     menu_cursor: usize,
     file_scroll: usize,
     files_rect: Rect,
@@ -289,6 +373,8 @@ impl App {
             filter_edit: false,
             diff_view: DiffView::default(),
             scroll_drag: None,
+            divider_dragging: false,
+            file_pane_width: None,
             menu_cursor: 0,
             file_scroll: 0,
             files_rect: Rect::default(),
@@ -438,6 +524,7 @@ impl App {
         if matches!(self.overlay, Overlay::Confirm(..))
             || self.diff_view.dragging
             || self.scroll_drag.is_some()
+            || self.divider_dragging
             || matches!(self.overlay, Overlay::Menu(..))
         {
             return;
@@ -537,6 +624,19 @@ impl App {
                 ("Esc Close", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             ];
         }
+        if self.diff_view.search_edit {
+            return vec![
+                (
+                    "Enter Find next",
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                ),
+                ("Esc Done", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                (
+                    "Backspace Delete",
+                    KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                ),
+            ];
+        }
         if self.filter_edit {
             return vec![
                 (
@@ -588,6 +688,14 @@ impl App {
         ];
         if let Some(file) = self.entry() {
             if self.diff_view.focus_diff {
+                keys.push((
+                    "f Find diff",
+                    KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+                ));
+                keys.push((
+                    "] Next hunk",
+                    KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE),
+                ));
                 keys.push(("y Copy lines", Action::CopyPath.key()));
             }
             if self.diff_view.focus_diff
@@ -692,10 +800,11 @@ impl App {
             .diff
             .as_ref()
             .map(|diff| {
+                let gutter_width = diff.gutter_width();
                 diff.rows
                     .iter()
                     .map(|row| {
-                        Paragraph::new(row.text.as_str())
+                        Paragraph::new(format!("{}{}", row.gutter(gutter_width), row.text))
                             .wrap(Wrap { trim: false })
                             .line_count(width)
                             .max(1)
@@ -823,14 +932,84 @@ impl App {
             self.diff_view.anchor = None;
             self.diff_view.end = None;
         }
+        self.reveal_diff_cursor();
+    }
+    fn reveal_diff_cursor(&mut self) {
         let height = self.diff_rect.height.saturating_sub(2).max(1) as usize;
         let heights = self.diff_row_heights();
+        if self.diff_view.diff_cursor >= heights.len() {
+            return;
+        }
         let start: usize = heights.iter().take(self.diff_view.diff_cursor).sum();
         let end = start + heights[self.diff_view.diff_cursor];
         if start < self.diff_view.scroll {
             self.diff_view.scroll = start;
         } else if end > self.diff_view.scroll + height {
             self.diff_view.scroll = start.max(end.saturating_sub(height));
+        }
+    }
+    fn jump_hunk(&mut self, forward: bool) {
+        let Some(diff) = &self.diff_view.diff else {
+            return;
+        };
+        let cursor = self.diff_view.diff_cursor;
+        let next = if forward {
+            diff.rows
+                .iter()
+                .enumerate()
+                .find(|(i, r)| *i > cursor && r.text.starts_with("@@ "))
+                .map(|(i, _)| i)
+        } else {
+            diff.rows
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, r)| *i < cursor && r.text.starts_with("@@ "))
+                .map(|(i, _)| i)
+        };
+        if let Some(i) = next {
+            self.diff_view.focus_diff = true;
+            self.diff_view.diff_cursor = i;
+            self.diff_view.anchor = None;
+            self.diff_view.end = None;
+            self.reveal_diff_cursor();
+        } else {
+            self.notice = if forward {
+                "No next hunk"
+            } else {
+                "No previous hunk"
+            }
+            .into();
+        }
+    }
+    fn search_diff(&mut self, forward: bool, include_current: bool) {
+        let Some(diff) = &self.diff_view.diff else {
+            return;
+        };
+        if self.diff_view.search.is_empty() || diff.rows.is_empty() {
+            return;
+        }
+        let query = self.diff_view.search.to_lowercase();
+        let len = diff.rows.len();
+        let start = self.diff_view.diff_cursor.min(len - 1);
+        let offset = usize::from(!include_current);
+        let found = (offset..len + offset)
+            .map(|step| {
+                if forward {
+                    (start + step) % len
+                } else {
+                    (start + len - (step % len)) % len
+                }
+            })
+            .find(|&i| diff.rows[i].text.to_lowercase().contains(&query));
+        if let Some(i) = found {
+            self.diff_view.diff_cursor = i;
+            self.diff_view.focus_diff = true;
+            self.diff_view.anchor = None;
+            self.diff_view.end = None;
+            self.reveal_diff_cursor();
+        } else {
+            self.notice = "No matches in this diff".into();
         }
     }
     fn run_action(&mut self, action: Action) {
@@ -1227,6 +1406,28 @@ impl App {
             }
             return;
         }
+        if self.diff_view.search_edit {
+            match k.code {
+                KeyCode::Esc => self.diff_view.search_edit = false,
+                KeyCode::Enter => {
+                    self.search_diff(!k.modifiers.contains(KeyModifiers::SHIFT), false)
+                }
+                KeyCode::Backspace => {
+                    self.diff_view.search.pop();
+                    self.search_diff(true, true);
+                }
+                KeyCode::Char(c)
+                    if !k
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    self.diff_view.search.push(c);
+                    self.search_diff(true, true);
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.filter_edit {
             match k.code {
                 KeyCode::Esc | KeyCode::Enter => self.filter_edit = false,
@@ -1251,6 +1452,11 @@ impl App {
             return;
         }
         if k.modifiers.contains(KeyModifiers::CONTROL) {
+            if k.code == KeyCode::Char('f') {
+                self.diff_view.search_edit = true;
+                self.diff_view.focus_diff = true;
+                return;
+            }
             if k.code == KeyCode::Char('c') && self.diff_view.focus_diff {
                 self.run_action(Action::CopyLines);
             }
@@ -1270,6 +1476,14 @@ impl App {
             KeyCode::Esc if self.editor.amend_message.is_some() => {
                 self.cancel_amend();
             }
+            KeyCode::Char('f') if self.diff_view.focus_diff => {
+                self.diff_view.search_edit = true;
+            }
+            KeyCode::Char('n') if self.diff_view.focus_diff => self.search_diff(true, false),
+            KeyCode::Char('N') if self.diff_view.focus_diff => self.search_diff(false, false),
+            KeyCode::Char(']') if self.diff_view.focus_diff => self.jump_hunk(true),
+            KeyCode::Char('[') if self.diff_view.focus_diff => self.jump_hunk(false),
+            KeyCode::Esc if !self.diff_view.search.is_empty() => self.diff_view.search.clear(),
             KeyCode::Char('/') => {
                 self.filter_edit = true;
                 self.editor.edit_message = false;
@@ -1464,6 +1678,25 @@ impl App {
                     self.run_action(items[i].1);
                 }
             }
+            return;
+        }
+        if self.divider_dragging {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.file_pane_width = Some(m.column.saturating_sub(self.files_rect.x));
+                }
+                MouseEventKind::Up(MouseButton::Left) => self.divider_dragging = false,
+                _ => {}
+            }
+            return;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.diff_rect.width > 0
+            && m.column == self.diff_rect.x
+            && m.row > self.diff_rect.y
+            && m.row < self.diff_rect.bottom().saturating_sub(1)
+        {
+            self.divider_dragging = true;
             return;
         }
         if let Some(drag) = self.scroll_drag {
@@ -1779,6 +2012,190 @@ mod ui_tests {
         fs::write(path.join("a"), "changed\n").unwrap();
         app.refresh().unwrap();
         assert!(!Rc::ptr_eq(&resized, &app.diff_row_heights()));
+    }
+    #[test]
+    fn search_and_hunk_navigation_preserve_row_mapping() {
+        let path = test_path("git-soda-review-navigation");
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(path.join("a"), "first needle\nother\nlast needle\n").unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        for c in "needle".chars() {
+            app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        let first = app.diff_view.diff_cursor;
+        assert!(app.diff_view.diff.as_ref().unwrap().rows[first]
+            .text
+            .contains("first needle"));
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let last = app.diff_view.diff_cursor;
+        assert!(last > first);
+        assert!(app.diff_view.diff.as_ref().unwrap().rows[last]
+            .text
+            .contains("last needle"));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT));
+        assert_eq!(app.diff_view.diff_cursor, first);
+        app.key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE));
+        assert!(
+            app.diff_view.diff.as_ref().unwrap().rows[app.diff_view.diff_cursor]
+                .text
+                .starts_with("@@ ")
+        );
+        app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(app
+            .files
+            .iter()
+            .any(|f| f.area == Area::Staged && f.path == "a"));
+    }
+    #[test]
+    fn sidebar_shows_file_counts_and_filtered_section_totals() {
+        let path = test_path("git-soda-sidebar-stats");
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .current_dir(&path)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        fs::write(path.join("a"), "old\n").unwrap();
+        git(&["add", "a"]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(path.join("a"), "new\nextra\n").unwrap();
+        fs::write(path.join("b"), "new\n").unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        let row = |y: u16| {
+            (app.files_rect.x..app.files_rect.right())
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let header = row(app.files_rect.y + 1);
+        let file = row(app.files_rect.y + 2);
+        assert!(header.contains("MODIFIED +2 -1"), "{header}");
+        assert!(file.contains("+2 -1"), "{file}");
+        app.filter = "b".into();
+        app.update_filter();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        let filtered: String = (app.files_rect.x..app.files_rect.right())
+            .map(|x| buffer[(x, app.files_rect.y + 1)].symbol())
+            .collect();
+        assert!(filtered.contains("UNTRACKED +1"), "{filtered}");
+    }
+    #[test]
+    fn dragging_divider_resizes_and_keeps_panes_usable() {
+        let path = test_path("git-soda-divider");
+        assert!(Command::new("git")
+            .current_dir(&path)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(path.join("a"), "first\nsecond\n").unwrap();
+        let mut app = App::new(Repo::open(&path).unwrap()).unwrap();
+        let mut term = Terminal::new(TestBackend::new(100, 25)).unwrap();
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert_eq!(app.files_rect.width, 25);
+        let row = app.diff_rect.y + app.diff_rect.height / 2;
+        let event = |kind, column| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(event(
+            MouseEventKind::Down(MouseButton::Left),
+            app.diff_rect.x,
+        ));
+        assert!(app.divider_dragging);
+        app.mouse(event(MouseEventKind::Drag(MouseButton::Left), 50));
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert_eq!(app.files_rect.width, 50);
+        assert_eq!(app.entry().unwrap().path, "a");
+        app.mouse(event(MouseEventKind::Drag(MouseButton::Left), 99));
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert_eq!(app.files_rect.width, 70);
+        assert_eq!(app.diff_rect.width, 30);
+        app.mouse(event(MouseEventKind::Drag(MouseButton::Left), 0));
+        term.draw(|frame| ui(frame, &mut app)).unwrap();
+        assert_eq!(app.files_rect.width, 20);
+        app.mouse(event(MouseEventKind::Up(MouseButton::Left), 0));
+        assert!(!app.divider_dragging);
+        assert!(app.scroll_drag.is_none());
+        assert!(app.diff_view.anchor.is_none());
+    }
+    #[test]
+    fn commit_editor_handles_escape_word_navigation_in_both_fields() {
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let mut editor = CommitEditor {
+            message: "alpha beta".into(),
+            message_cursor: 10,
+            body: "first second".into(),
+            body_cursor: 12,
+            ..CommitEditor::default()
+        };
+        editor.handle_subject_key(alt('b'));
+        assert_eq!(editor.message_cursor, 6);
+        editor.handle_subject_key(alt('f'));
+        assert_eq!(editor.message_cursor, 10);
+        assert_eq!(editor.message, "alpha beta");
+        editor.handle_subject_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+        assert_eq!(editor.message, "alpha betab");
+        editor.edit_body = true;
+        editor.handle_body_key(alt('b'));
+        assert_eq!(editor.body_cursor, 6);
+        editor.handle_body_key(alt('f'));
+        assert_eq!(editor.body_cursor, 12);
+        assert_eq!(editor.body, "first second");
+    }
+    #[test]
+    fn commit_editor_control_arrows_move_by_word_and_line() {
+        let mut editor = CommitEditor {
+            message: "Fix café, déjà_vu!".into(),
+            ..CommitEditor::default()
+        };
+        let ctrl = |key| KeyEvent::new(key, KeyModifiers::CONTROL);
+        editor.message_cursor = editor.message.len();
+        editor.handle_subject_key(ctrl(KeyCode::Left));
+        assert_eq!(&editor.message[editor.message_cursor..], "déjà_vu!");
+        editor.handle_subject_key(ctrl(KeyCode::Left));
+        assert_eq!(&editor.message[editor.message_cursor..], "café, déjà_vu!");
+        editor.handle_subject_key(ctrl(KeyCode::Right));
+        assert_eq!(&editor.message[editor.message_cursor..], "déjà_vu!");
+        editor.handle_subject_key(ctrl(KeyCode::Right));
+        assert_eq!(editor.message_cursor, editor.message.len());
+        editor.handle_subject_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        assert_eq!(&editor.message[editor.message_cursor..], "!");
+        editor.edit_body = true;
+        editor.body = "First café\nSecond word\nThird".into();
+        editor.body_cursor = editor.body.len();
+        editor.handle_body_key(ctrl(KeyCode::Left));
+        assert_eq!(&editor.body[editor.body_cursor..], "Third");
+        editor.handle_body_key(ctrl(KeyCode::Up));
+        assert_eq!(&editor.body[editor.body_cursor..], "Second word\nThird");
+        editor.handle_body_key(ctrl(KeyCode::Down));
+        assert_eq!(&editor.body[editor.body_cursor..], "Third");
+        editor.body_cursor = 0;
+        editor.handle_body_key(ctrl(KeyCode::Left));
+        assert_eq!(editor.body_cursor, 0);
+        editor.body_cursor = editor.body.len();
+        editor.handle_body_key(ctrl(KeyCode::Right));
+        assert_eq!(editor.body_cursor, editor.body.len());
     }
     #[test]
     fn confirmation_buttons_remain_separate_from_wrapped_text() {

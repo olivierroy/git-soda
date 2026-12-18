@@ -1,6 +1,6 @@
 use crate::patch::partial_patch;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -18,10 +18,18 @@ pub struct FileEntry {
     pub path: String,
     pub area: Area,
     pub code: char,
+    pub stats: Option<LineStats>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineStats {
+    pub additions: usize,
+    pub deletions: usize,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffLine {
     pub text: String,
+    pub old_number: Option<usize>,
+    pub new_number: Option<usize>,
     pub hunk: Option<usize>,
     pub line: Option<usize>,
 }
@@ -35,6 +43,21 @@ pub struct Diff {
     pub raw: String,
     pub rows: Vec<DiffLine>,
     pub hunks: Vec<Hunk>,
+    pub additions: usize,
+    pub deletions: usize,
+    gutter_width: usize,
+}
+impl Diff {
+    pub fn gutter_width(&self) -> usize {
+        self.gutter_width
+    }
+}
+impl DiffLine {
+    pub fn gutter(&self, width: usize) -> String {
+        let old = self.old_number.map(|n| n.to_string()).unwrap_or_default();
+        let new = self.new_number.map(|n| n.to_string()).unwrap_or_default();
+        format!("{old:>width$} {new:>width$} ")
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -124,6 +147,7 @@ impl Repo {
                     path,
                     area: Area::Untracked,
                     code: '?',
+                    stats: None,
                 });
                 continue;
             }
@@ -135,6 +159,7 @@ impl Repo {
                     path,
                     area: Area::Conflict,
                     code: 'U',
+                    stats: None,
                 });
                 continue;
             }
@@ -143,6 +168,7 @@ impl Repo {
                     path: path.clone(),
                     area: Area::Staged,
                     code: x,
+                    stats: None,
                 });
             }
             if y != ' ' {
@@ -150,6 +176,7 @@ impl Repo {
                     path,
                     area: Area::Modified,
                     code: y,
+                    stats: None,
                 });
             }
         }
@@ -179,9 +206,28 @@ impl Repo {
                         path,
                         area: Area::Staged,
                         code: status[0] as char,
+                        stats: None,
                     });
                 }
             }
+        }
+        let staged = if entries.iter().any(|entry| entry.area == Area::Staged) {
+            self.line_stats(true)?
+        } else {
+            HashMap::new()
+        };
+        let modified = if entries.iter().any(|entry| entry.area == Area::Modified) {
+            self.line_stats(false)?
+        } else {
+            HashMap::new()
+        };
+        for entry in &mut entries {
+            entry.stats = match entry.area {
+                Area::Staged => staged.get(&entry.path).copied(),
+                Area::Modified => modified.get(&entry.path).copied(),
+                Area::Untracked => self.untracked_stats(&entry.path),
+                Area::Conflict => None,
+            };
         }
         entries.sort_by(|a, b| {
             area_order(a.area)
@@ -189,6 +235,71 @@ impl Repo {
                 .then(a.path.cmp(&b.path))
         });
         Ok(entries)
+    }
+    fn line_stats(&self, staged: bool) -> Result<HashMap<String, LineStats>, String> {
+        let mut args = vec![
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-z",
+        ];
+        if staged {
+            args.push("--cached");
+            if let Some(base) = &self.amend_base {
+                args.push(base);
+            }
+        }
+        args.push("--");
+        let output = self.git(&args, None)?;
+        let mut stats = HashMap::new();
+        for record in output
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            let mut fields = record.splitn(3, |byte| *byte == b'\t');
+            let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let Ok(additions) = std::str::from_utf8(add).unwrap_or("").parse() else {
+                continue;
+            };
+            let Ok(deletions) = std::str::from_utf8(del).unwrap_or("").parse() else {
+                continue;
+            };
+            let path =
+                String::from_utf8(path.to_vec()).map_err(|_| "A file path is not valid UTF-8")?;
+            stats.insert(
+                path,
+                LineStats {
+                    additions,
+                    deletions,
+                },
+            );
+        }
+        Ok(stats)
+    }
+    fn untracked_stats(&self, path: &str) -> Option<LineStats> {
+        let path = self.root.join(path);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > 2_000_000 {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+            return None;
+        }
+        let additions = bytes.iter().filter(|byte| **byte == b'\n').count()
+            + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+        Some(LineStats {
+            additions,
+            deletions: 0,
+        })
     }
     pub fn diff(&self, entry: &FileEntry) -> Result<Diff, String> {
         if entry.area == Area::Untracked {
@@ -299,12 +410,27 @@ pub fn parse_diff(raw: String) -> Diff {
     let mut hunks: Vec<Hunk> = Vec::new();
     let mut header = Vec::new();
     let mut current: Option<usize> = None;
+    let (mut old, mut new) = (0usize, 0usize);
     for line in raw.lines() {
         if line.starts_with("diff --git ") {
             header.clear();
             current = None;
         }
         if line.starts_with("@@ ") {
+            let mut fields = line.split_whitespace();
+            let starts = (fields.nth(1), fields.next());
+            old = starts
+                .0
+                .and_then(|v| v.strip_prefix('-'))
+                .and_then(|v| v.split(',').next())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            new = starts
+                .1
+                .and_then(|v| v.strip_prefix('+'))
+                .and_then(|v| v.split(',').next())
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             let h = hunks.len();
             hunks.push(Hunk {
                 header: header.clone(),
@@ -313,6 +439,8 @@ pub fn parse_diff(raw: String) -> Diff {
             current = Some(h);
             rows.push(DiffLine {
                 text: line.into(),
+                old_number: None,
+                new_number: None,
                 hunk: None,
                 line: None,
             });
@@ -322,8 +450,29 @@ pub fn parse_diff(raw: String) -> Diff {
             let i = hunks[h].lines.len();
             hunks[h].lines.push(line.into());
             let change = line.starts_with('+') || line.starts_with('-');
+            let (old_number, new_number) = match line.as_bytes().first() {
+                Some(b'-') => {
+                    let n = old;
+                    old += 1;
+                    (Some(n), None)
+                }
+                Some(b'+') => {
+                    let n = new;
+                    new += 1;
+                    (None, Some(n))
+                }
+                Some(b' ') => {
+                    let pair = (Some(old), Some(new));
+                    old += 1;
+                    new += 1;
+                    pair
+                }
+                _ => (None, None),
+            };
             rows.push(DiffLine {
                 text: line.into(),
+                old_number,
+                new_number,
                 hunk: change.then_some(h),
                 line: change.then_some(i),
             });
@@ -331,12 +480,38 @@ pub fn parse_diff(raw: String) -> Diff {
             header.push(line.into());
             rows.push(DiffLine {
                 text: line.into(),
+                old_number: None,
+                new_number: None,
                 hunk: None,
                 line: None,
             });
         }
     }
-    Diff { raw, rows, hunks }
+    let gutter_width = rows
+        .iter()
+        .flat_map(|row| [row.old_number, row.new_number])
+        .flatten()
+        .max()
+        .unwrap_or(0)
+        .to_string()
+        .len()
+        .max(3);
+    let additions = rows
+        .iter()
+        .filter(|row| row.hunk.is_some() && row.text.starts_with('+'))
+        .count();
+    let deletions = rows
+        .iter()
+        .filter(|row| row.hunk.is_some() && row.text.starts_with('-'))
+        .count();
+    Diff {
+        raw,
+        rows,
+        hunks,
+        additions,
+        deletions,
+        gutter_width,
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +559,21 @@ mod tests {
             .iter()
             .position(|r| r.line.is_some() && r.text.starts_with(prefix))
             .unwrap()
+    }
+    #[test]
+    fn diff_line_numbers_follow_hunks_and_missing_newline_markers() {
+        let diff = parse_diff("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -3,2 +3,3 @@\n context\n-old\n+new\n+extra\n\\ No newline at end of file\n@@ -20 +21 @@\n-before\n+after\n".into());
+        let numbers = |text: &str| {
+            let row = diff.rows.iter().find(|r| r.text == text).unwrap();
+            (row.old_number, row.new_number)
+        };
+        assert_eq!(numbers(" context"), (Some(3), Some(3)));
+        assert_eq!(numbers("-old"), (Some(4), None));
+        assert_eq!(numbers("+new"), (None, Some(4)));
+        assert_eq!(numbers("+extra"), (None, Some(5)));
+        assert_eq!(numbers("-before"), (Some(20), None));
+        assert_eq!(numbers("+after"), (None, Some(21)));
+        assert_eq!(numbers("\\ No newline at end of file"), (None, None));
     }
     #[test]
     fn stage_and_unstage_one_line_without_touching_worktree() {
@@ -436,6 +626,65 @@ mod tests {
             .unwrap_err()
             .contains("changed"));
         assert_eq!(repo.git(&["diff", "--cached"], None).unwrap(), b"");
+    }
+    #[test]
+    fn status_counts_staged_unstaged_untracked_and_binary_separately() {
+        let mut repo = setup();
+        let path = repo.root.join("file with spaces");
+        fs::write(&path, "one\nstaged\nlast\n").unwrap();
+        repo.git(&["add", "--", "file with spaces"], None).unwrap();
+        fs::write(&path, "one\nstaged\nlast\nextra\n").unwrap();
+        fs::write(repo.root.join("new\tfile"), "first\nsecond").unwrap();
+        fs::write(repo.root.join("binary"), b"a\0b").unwrap();
+        let entries = repo.status().unwrap();
+        let stats = |name: &str, area| {
+            entries
+                .iter()
+                .find(|f| f.path == name && f.area == area)
+                .unwrap()
+                .stats
+        };
+        assert_eq!(
+            stats("file with spaces", Area::Staged),
+            Some(LineStats {
+                additions: 1,
+                deletions: 1
+            })
+        );
+        assert_eq!(
+            stats("file with spaces", Area::Modified),
+            Some(LineStats {
+                additions: 1,
+                deletions: 0
+            })
+        );
+        assert_eq!(
+            stats("new\tfile", Area::Untracked),
+            Some(LineStats {
+                additions: 2,
+                deletions: 0
+            })
+        );
+        assert_eq!(stats("binary", Area::Untracked), None);
+        repo.git(&["commit", "-qm", "staged change"], None).unwrap();
+        repo.amend_base = Some(
+            String::from_utf8(repo.git(&["rev-parse", "HEAD^"], None).unwrap())
+                .unwrap()
+                .trim()
+                .to_owned(),
+        );
+        let entries = repo.status().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .find(|f| f.path == "file with spaces" && f.area == Area::Staged)
+                .unwrap()
+                .stats,
+            Some(LineStats {
+                additions: 1,
+                deletions: 1
+            })
+        );
     }
     #[test]
     fn separates_untracked_and_staged() {
